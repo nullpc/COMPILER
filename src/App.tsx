@@ -46,6 +46,7 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [executionResult, setExecutionResult] = useState<ExecutionResult | null>(null);
   const [inputBuffer, setInputBuffer] = useState<string[]>([]);
+  const [customStdin, setCustomStdin] = useState<string>('');
 
   // Mobile layout state: toggle between editor view and output console
   const [mobileTab, setMobileTab] = useState<'editor' | 'output'>('editor');
@@ -109,22 +110,38 @@ export default function App() {
   };
 
   // RUN CODE (Ctrl + F9)
-  const handleRun = () => {
+  const executeCode = (targetCode: string, explicitInputs?: string[]) => {
     setIsRunning(true);
-    // On mobile, auto show output screen
     setMobileTab('output');
 
+    const effectiveInput =
+      explicitInputs !== undefined
+        ? explicitInputs
+        : customStdin.trim().length > 0
+        ? [customStdin]
+        : inputBuffer;
+
     setTimeout(() => {
-      const res = CInterpreter.run(code, inputBuffer);
+      const res = CInterpreter.run(targetCode, effectiveInput);
       setExecutionResult(res);
       setIsRunning(false);
 
       if (res.success) {
-        showToast('Program compiled and ran successfully!', 'success');
+        showToast(`Compiled & ran in ${res.executionTimeMs}ms!`, 'success');
       } else {
-        showToast('Compilation encountered errors. Check output.', 'error');
+        showToast('Compilation or runtime error. Check Output / Diagnostics.', 'error');
       }
-    }, 150);
+    }, 60);
+  };
+
+  const handleRun = () => {
+    executeCode(code);
+  };
+
+  const handleRunWithCustomStdin = (stdinText: string) => {
+    setCustomStdin(stdinText);
+    const trimmed = stdinText.trim();
+    executeCode(code, trimmed ? [trimmed] : []);
   };
 
   // COMPILE ONLY (Alt + F9)
@@ -263,13 +280,18 @@ export default function App() {
   };
 
   // Insert pasted code
-  const handleInsertPastedCode = (pasted: string, targetName: string) => {
+  const handleInsertPastedCode = (pasted: string, targetName: string, autoRun = false) => {
     setCode(pasted);
     setFilename(targetName);
     setActiveProgramId(null);
     setIsModified(true);
     setExecutionResult(null);
-    showToast(`Inserted code into ${targetName}`, 'success');
+    setInputBuffer([]);
+    if (autoRun) {
+      executeCode(pasted, customStdin.trim() ? [customStdin] : []);
+    } else {
+      showToast(`Inserted code into ${targetName}`, 'success');
+    }
   };
 
   // New File / Reset to Default Hello World in C
@@ -328,8 +350,14 @@ export default function App() {
 
   // Interactive user input for scanf / cin
   const handleSendInput = (inputVal: string) => {
-    const newBuf = [...inputBuffer, inputVal];
-    setInputBuffer(newBuf);
+    const newBuf = customStdin.trim()
+      ? [customStdin, inputVal]
+      : [...inputBuffer, inputVal];
+    if (customStdin.trim()) {
+      setCustomStdin((prev) => `${prev}\n${inputVal}`);
+    } else {
+      setInputBuffer(newBuf);
+    }
 
     // Re-run with new input
     const res = CInterpreter.run(code, newBuf);
@@ -480,6 +508,9 @@ export default function App() {
                 result={executionResult}
                 isRunning={isRunning}
                 theme={theme}
+                customStdin={customStdin}
+                onCustomStdinChange={setCustomStdin}
+                onRunWithCustomStdin={handleRunWithCustomStdin}
                 onClear={handleClearScreen}
                 onReRun={handleRun}
                 onSendInput={handleSendInput}
@@ -540,13 +571,14 @@ export default function App() {
         onClose={() => setIsShortcutsOpen(false)}
       />
 
-      {/* Lab Practical Report Generator (Print/PDF for DYPCET & Other Colleges) */}
+      {/* Lab Practical Report Generator (Native Vector PDF / Print for DYPCET & All Colleges) */}
       <LabReportModal
         isOpen={isLabReportOpen}
         onClose={() => setIsLabReportOpen(false)}
         code={code}
         filename={filename}
         outputLogs={executionResult ? executionResult.logs.filter(l => l.type === 'stdout').map(l => l.text) : []}
+        graphicsCommands={executionResult?.graphicsCommands || []}
       />
 
       {/* Floating Toast Notification */}

@@ -32,14 +32,18 @@ interface Token {
 // Fast tokenizer for C / C++ with special emphasis on faint white / gray comments
 function tokenizeCCode(source: string): Token[] {
   if (!source) return [];
+  // Keep typing & scrolling instant for very heavy files (>40,000 chars)
+  if (source.length > 40000) {
+    return [{ type: 'text', text: source }];
+  }
 
   // Match:
   // 1. Comments: /* multi-line */ or // single-line
   // 2. Strings & Character literals: "..." or '...'
   // 3. Preprocessor directives: #include, #define, etc.
-  // 4. Keywords and standard Turbo C / C library functions
+  // 4. Keywords and standard C / C++ / Turbo C functions & STL types
   // 5. Numeric literals
-  const regex = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^[ \t]*#[^\n]*)|(\b(?:int|char|float|double|void|long|short|signed|unsigned|struct|union|enum|typedef|auto|register|static|extern|const|volatile|return|if|else|switch|case|default|while|do|for|break|continue|goto|sizeof|inline|restrict|bool|true|false|NULL|printf|scanf|clrscr|getch|puts|gets|cin|cout|endl)\b)|(\b\d+(?:\.\d+)?\b|0x[0-9a-fA-F]+\b)/gm;
+  const regex = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^[ \t]*#[^\n]*)|(\b(?:int|char|float|double|void|long|short|signed|unsigned|struct|union|enum|typedef|auto|register|static|extern|const|volatile|return|if|else|switch|case|default|while|do|for|break|continue|goto|sizeof|inline|restrict|bool|true|false|NULL|nullptr|class|public|private|protected|virtual|override|template|typename|namespace|using|new|delete|this|try|catch|throw|vector|string|stack|queue|map|set|pair|printf|scanf|clrscr|getch|puts|gets|fgets|malloc|calloc|free|cin|cout|endl|std)\b)|(\b\d+(?:\.\d+)?\b|0x[0-9a-fA-F]+\b)/gm;
 
   const tokens: Token[] = [];
   let lastIndex = 0;
@@ -205,7 +209,8 @@ export function CodeEditor({
     }
   };
 
-  const lines = code.split('\n');
+  const lines = useMemo(() => code.split('\n'), [code]);
+  const gutterPx = lines.length >= 1000 ? 60 : 48;
 
   // Tokenize code for syntax highlighting
   const tokens = useMemo(() => tokenizeCCode(code), [code]);
@@ -344,7 +349,8 @@ export function CodeEditor({
         <div
           ref={lineNumbersRef}
           aria-hidden="true"
-          className={`w-12 py-3 px-2 text-right select-none overflow-hidden font-mono border-r shrink-0 ${FONT_SIZE_MAP[fontSize].textClass} ${FONT_SIZE_MAP[fontSize].lineClass} ${themeStyles.lineNums}`}
+          style={{ width: `${gutterPx}px` }}
+          className={`py-3 px-2 text-right select-none overflow-hidden font-mono border-r shrink-0 ${FONT_SIZE_MAP[fontSize].textClass} ${FONT_SIZE_MAP[fontSize].lineClass} ${themeStyles.lineNums}`}
         >
           {lines.map((_, i) => (
             <div key={i}>{i + 1}</div>
@@ -380,7 +386,7 @@ export function CodeEditor({
           aria-hidden="true"
           className={`absolute top-0 right-0 bottom-0 pointer-events-none select-none font-mono whitespace-pre overflow-hidden z-0 p-3 m-0 border-none ${FONT_SIZE_MAP[fontSize].textClass} ${FONT_SIZE_MAP[fontSize].lineClass}`}
           style={{
-            left: '48px', // matches w-12 (48px) line numbers column
+            left: `${gutterPx}px`,
             tabSize: 4,
             MozTabSize: 4,
             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace'

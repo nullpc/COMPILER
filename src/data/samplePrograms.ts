@@ -402,5 +402,144 @@ void main() {
     getch();
 }
 `
+  },
+  {
+    id: 'linked-list-c',
+    title: '13. Singly Linked List (malloc & Pointers)',
+    filename: 'LINKLIST.C',
+    category: 'Functions & Pointers',
+    description: 'Dynamic memory allocation with struct Node, malloc(), pointers, and traversal.',
+    code: `#include <stdio.h>
+#include <stdlib.h>
+
+struct Node {
+    int data;
+    struct Node* next;
+};
+
+struct Node* insertFront(struct Node* head, int value) {
+    struct Node* newNode = (struct Node*)malloc(sizeof(struct Node));
+    newNode->data = value;
+    newNode->next = head;
+    return newNode;
+}
+
+void printList(struct Node* head) {
+    struct Node* curr = head;
+    printf("Linked List: ");
+    while (curr != NULL) {
+        printf("%d -> ", curr->data);
+        curr = curr->next;
+    }
+    printf("NULL\\n");
+}
+
+int main() {
+    struct Node* head = NULL;
+    head = insertFront(head, 40);
+    head = insertFront(head, 30);
+    head = insertFront(head, 20);
+    head = insertFront(head, 10);
+
+    printList(head);
+    return 0;
+}
+`
+  },
+  {
+    id: 'quicksort-bsearch',
+    title: '14. QuickSort + Binary Search (Pointers)',
+    filename: 'QSORT.C',
+    category: 'Functions & Pointers',
+    description: 'Divide-and-conquer QuickSort using pointer swap(&a, &b) followed by Binary Search.',
+    code: `#include <stdio.h>
+
+void swap(int *a, int *b) {
+    int t = *a;
+    *a = *b;
+    *b = t;
+}
+
+int partition(int arr[], int low, int high) {
+    int pivot = arr[high];
+    int i = low - 1;
+    for (int j = low; j < high; j++) {
+        if (arr[j] <= pivot) {
+            i++;
+            swap(&arr[i], &arr[j]);
+        }
+    }
+    swap(&arr[i + 1], &arr[high]);
+    return i + 1;
+}
+
+void quickSort(int arr[], int low, int high) {
+    if (low < high) {
+        int pi = partition(arr, low, high);
+        quickSort(arr, low, pi - 1);
+        quickSort(arr, pi + 1, high);
+    }
+}
+
+int binarySearch(int arr[], int n, int target) {
+    int left = 0, right = n - 1;
+    while (left <= right) {
+        int mid = (left + right) / 2;
+        if (arr[mid] == target) return mid;
+        if (arr[mid] < target) left = mid + 1;
+        else right = mid - 1;
+    }
+    return -1;
+}
+
+int main() {
+    int arr[] = {64, 25, 12, 22, 11, 90, 43};
+    int n = sizeof(arr) / sizeof(arr[0]);
+
+    quickSort(arr, 0, n - 1);
+
+    printf("Sorted Array: ");
+    for (int i = 0; i < n; i++) printf("%d ", arr[i]);
+
+    int target = 43;
+    int idx = binarySearch(arr, n, target);
+    printf("\\nFound %d at index %d\\n", target, idx);
+    return 0;
+}
+`
+  },
+  {
+    id: 'cpp-stl-showcase',
+    title: '15. Modern C++ STL (Vector, Sort & Map)',
+    filename: 'STL_DEMO.CPP',
+    category: 'C++ OOP',
+    description: 'Demonstrates C++ STL vector, sort(), range-based for loops, and map frequency counting.',
+    code: `#include <iostream>
+#include <vector>
+#include <map>
+#include <algorithm>
+using namespace std;
+
+int main() {
+    vector<int> scores = {78, 95, 62, 88, 95, 74};
+    sort(scores.begin(), scores.end());
+
+    cout << "Sorted Scores: ";
+    for (auto s : scores) {
+        cout << s << " ";
+    }
+    cout << endl;
+
+    map<string, int> marks;
+    marks["DSA"] = 94;
+    marks["OS"] = 89;
+    marks["DBMS"] = 92;
+
+    cout << "DSA Marks  : " << marks["DSA"] << endl;
+    cout << "OS Marks   : " << marks["OS"] << endl;
+    cout << "DBMS Marks : " << marks["DBMS"] << endl;
+    return 0;
+}
+`
   }
 ];

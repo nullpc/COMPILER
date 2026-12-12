@@ -20,7 +20,23 @@ export interface ExecutionLog {
 }
 
 export interface GraphicsCommand {
-  type: 'init' | 'circle' | 'line' | 'rectangle' | 'ellipse' | 'bar' | 'text' | 'clear' | 'color' | 'bkcolor';
+  type:
+    | 'init'
+    | 'circle'
+    | 'line'
+    | 'rectangle'
+    | 'ellipse'
+    | 'fillellipse'
+    | 'arc'
+    | 'pieslice'
+    | 'bar'
+    | 'bar3d'
+    | 'putpixel'
+    | 'poly'
+    | 'text'
+    | 'clear'
+    | 'color'
+    | 'bkcolor';
   params: any;
 }
 

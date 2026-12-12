@@ -1,0 +1,2454 @@
+/**
+ * CForge Advanced C & C++ Compiler / Transpiler
+ * Token-aware static checker + C/C++ to JavaScript compiler supporting:
+ * - Full primitive types, const/static/unsigned/long long/bool/auto/string
+ * - typedef, enum, struct, union, C++ class (per-instance fields, constructors, inheritance, Class::method)
+ * - 1D / 2D / 3D arrays, VLAs, mutable null-terminated char[] C-strings
+ * - Pointers (&x, *p, ptr->field, malloc/calloc/free, new/delete) & C++ references (int &x)
+ * - Function prototypes, recursion, default parameters, C++ templates
+ * - Accurate C integer division & type casts, C char arithmetic, sizeof()
+ * - scanf / sscanf / cin / cout / getline (including inside while/if conditions)
+ * - C++ STL (vector, stack, queue, priority_queue, map, set, pair, sort, reverse, range-for)
+ * - Automatic __tick() infinite-loop & recursion-depth safety guards
+ */
+
+import { CompilerError } from '../types/compiler';
+import { PreprocessedResult } from './preprocessor';
+
+export interface Token {
+  type: 'ident' | 'number' | 'string' | 'char' | 'op' | 'punct';
+  value: string;
+  line: number;
+}
+
+const MULTI_OPS = [
+  '<<=', '>>=', '...',
+  '->', '::', '++', '--', '<=', '>=', '==', '!=',
+  '&&', '||', '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^='
+];
+
+const PRIMITIVE_TYPES = new Set([
+  'void', 'int', 'short', 'long', 'float', 'double', 'char', 'bool',
+  'signed', 'unsigned', 'size_t', 'ssize_t', 'int8_t', 'int16_t', 'int32_t', 'int64_t',
+  'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'auto', 'string', 'FILE'
+]);
+
+const TYPE_QUALIFIERS = new Set([
+  'const', 'static', 'extern', 'register', 'volatile', 'inline', 'virtual',
+  'explicit', 'mutable', 'constexpr', 'restrict', 'friend'
+]);
+
+const STL_CONTAINERS = new Set([
+  'vector', 'stack', 'queue', 'priority_queue', 'map', 'unordered_map',
+  'set', 'unordered_set', 'multiset', 'deque', 'list', 'pair'
+]);
+
+const CONTROL_KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default',
+  'break', 'continue', 'return', 'goto', 'sizeof', 'new', 'delete',
+  'try', 'catch', 'throw', 'true', 'false', 'nullptr', 'NULL', 'this',
+  'struct', 'union', 'class', 'enum', 'typedef', 'template', 'typename', 'namespace', 'using'
+]);
+
+/**
+ * Tokenize preprocessed C/C++ source into structured tokens with line numbers.
+ */
+export function tokenize(code: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  let line = 1;
+  const len = code.length;
+
+  while (i < len) {
+    const ch = code[i];
+
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+
+    // String literal
+    if (ch === '"') {
+      const startLine = line;
+      let val = '"';
+      i++;
+      while (i < len) {
+        const c = code[i];
+        if (c === '\n') line++;
+        val += c;
+        if (c === '\\' && i + 1 < len) {
+          val += code[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === '"') break;
+      }
+      // Adjacent string literal concatenation in C: "a" "b" -> "ab"
+      const prev = tokens[tokens.length - 1];
+      if (prev && prev.type === 'string') {
+        prev.value = prev.value.slice(0, -1) + val.slice(1);
+      } else {
+        tokens.push({ type: 'string', value: val, line: startLine });
+      }
+      continue;
+    }
+
+    // Character literal
+    if (ch === "'") {
+      const startLine = line;
+      let val = "'";
+      i++;
+      while (i < len) {
+        const c = code[i];
+        if (c === '\n') line++;
+        val += c;
+        if (c === '\\' && i + 1 < len) {
+          val += code[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === "'") break;
+      }
+      tokens.push({ type: 'char', value: val, line: startLine });
+      continue;
+    }
+
+    // Numeric literal (hex, binary, float, scientific, with C suffixes like LL, ULL, f)
+    if (/[0-9]/.test(ch) || (ch === '.' && i + 1 < len && /[0-9]/.test(code[i + 1]))) {
+      let j = i;
+      if (code[j] === '0' && (code[j + 1] === 'x' || code[j + 1] === 'X')) {
+        j += 2;
+        while (j < len && /[0-9a-fA-F]/.test(code[j])) j++;
+      } else if (code[j] === '0' && (code[j + 1] === 'b' || code[j + 1] === 'B')) {
+        j += 2;
+        while (j < len && /[01]/.test(code[j])) j++;
+      } else {
+        while (j < len && /[0-9]/.test(code[j])) j++;
+        if (code[j] === '.') {
+          j++;
+          while (j < len && /[0-9]/.test(code[j])) j++;
+        }
+        if (code[j] === 'e' || code[j] === 'E') {
+          j++;
+          if (code[j] === '+' || code[j] === '-') j++;
+          while (j < len && /[0-9]/.test(code[j])) j++;
+        }
+      }
+      let rawNum = code.slice(i, j);
+      // Skip C numeric suffixes (u, U, l, L, ll, LL, f, F)
+      while (j < len && /[uUlLfF]/.test(code[j])) j++;
+      // Handle leading zeros octal edge case safely (keep 0, 0x..., 0b..., 0.5)
+      if (/^0[0-7]+$/.test(rawNum)) {
+        rawNum = String(parseInt(rawNum, 8));
+      }
+      tokens.push({ type: 'number', value: rawNum, line });
+      i = j;
+      continue;
+    }
+
+    // Identifier / keyword
+    if (/[a-zA-Z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[a-zA-Z0-9_]/.test(code[j])) j++;
+      tokens.push({ type: 'ident', value: code.slice(i, j), line });
+      i = j;
+      continue;
+    }
+
+    // Multi-char operators
+    let matchedMulti = false;
+    for (const op of MULTI_OPS) {
+      if (code.startsWith(op, i)) {
+        tokens.push({ type: 'op', value: op, line });
+        i += op.length;
+        matchedMulti = true;
+        break;
+      }
+    }
+    if (matchedMulti) continue;
+
+    // Punctuation vs single-char operator
+    if ('{}()[];,:?~'.includes(ch)) {
+      tokens.push({ type: 'punct', value: ch, line });
+    } else {
+      tokens.push({ type: 'op', value: ch, line });
+    }
+    i++;
+  }
+
+  return tokens;
+}
+
+/**
+ * Accurate static syntax & structure check using the real lexer (no false positives!).
+ */
+export function runStaticCheck(source: string, prep: PreprocessedResult): CompilerError[] {
+  const errors: CompilerError[] = [];
+  const tokens = tokenize(prep.code);
+
+  // 1. Check for unclosed multi-line comments
+  let inStr = false;
+  let inChar = false;
+  let inBlockComment = false;
+  let blockStartLine = 1;
+  let lineNo = 1;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '\n') lineNo++;
+    if (inBlockComment) {
+      if (c === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inStr) {
+      if (c === '\\') { i++; continue; }
+      if (c === '"') inStr = false;
+      continue;
+    }
+    if (inChar) {
+      if (c === '\\') { i++; continue; }
+      if (c === "'") inChar = false;
+      continue;
+    }
+    if (c === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      inBlockComment = true;
+      blockStartLine = lineNo;
+      i++;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "'") inChar = true;
+  }
+
+  if (inBlockComment) {
+    errors.push({
+      line: blockStartLine,
+      message: 'Syntax error: Unterminated block comment /* ... */',
+      severity: 'error'
+    });
+  }
+
+  // 2. Check unclosed string literals
+  for (const tok of tokens) {
+    if (tok.type === 'string' && (!tok.value.endsWith('"') || tok.value.length < 2)) {
+      errors.push({
+        line: tok.line,
+        message: 'Syntax error: Unterminated string literal',
+        severity: 'error',
+        codeSnippet: tok.value.slice(0, 60)
+      });
+    }
+  }
+
+  // 3. Check balanced braces, parentheses, and brackets (100% immune to strings/comments)
+  const stack: Array<{ ch: string; line: number }> = [];
+  const pairs: Record<string, string> = { '}': '{', ')': '(', ']': '[' };
+  for (const tok of tokens) {
+    if (tok.type !== 'punct') continue;
+    if (tok.value === '{' || tok.value === '(' || tok.value === '[') {
+      stack.push({ ch: tok.value, line: tok.line });
+    } else if (tok.value === '}' || tok.value === ')' || tok.value === ']') {
+      const top = stack[stack.length - 1];
+      if (!top || top.ch !== pairs[tok.value]) {
+        errors.push({
+          line: tok.line,
+          message: `Syntax error: Unexpected closing '${tok.value}' without matching '${pairs[tok.value]}'`,
+          severity: 'error'
+        });
+      } else {
+        stack.pop();
+      }
+    }
+  }
+
+  if (stack.length > 0) {
+    const unclosed = stack[stack.length - 1];
+    errors.push({
+      line: unclosed.line,
+      message: `Compound statement error: Unclosed '${unclosed.ch}' opened on line ${unclosed.line}`,
+      severity: 'error'
+    });
+  }
+
+  // 4. Verify `main` entry point exists
+  let hasMain = false;
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (tokens[i].type === 'ident' && tokens[i].value === 'main' && tokens[i + 1].value === '(') {
+      hasMain = true;
+      break;
+    }
+  }
+  if (!hasMain) {
+    errors.push({
+      line: 1,
+      message: "Linker error: Undefined symbol 'main' (Every C/C++ program must define main())",
+      severity: 'error'
+    });
+  }
+
+  // 5. Gentle Turbo C compatibility warnings (non-fatal)
+  if (!prep.hasConio && tokens.some((t) => t.type === 'ident' && (t.value === 'clrscr' || t.value === 'getch'))) {
+    const tok = tokens.find((t) => t.type === 'ident' && (t.value === 'clrscr' || t.value === 'getch'))!;
+    errors.push({
+      line: tok.line,
+      message: "Warning: 'clrscr()' or 'getch()' used without #include <conio.h> (auto-linked by CForge)",
+      severity: 'warning'
+    });
+  }
+  if (!prep.hasGraphics && tokens.some((t) => t.type === 'ident' && t.value === 'initgraph')) {
+    const tok = tokens.find((t) => t.type === 'ident' && t.value === 'initgraph')!;
+    errors.push({
+      line: tok.line,
+      message: "Warning: 'initgraph()' used without #include <graphics.h> (auto-linked by CForge)",
+      severity: 'warning'
+    });
+  }
+
+  return errors;
+}
+
+interface StructFieldInfo {
+  name: string;
+  defaultExpr: string;
+  isFloat: boolean;
+  isCharArr: boolean;
+}
+
+interface StructDef {
+  name: string;
+  baseClass?: string;
+  fields: StructFieldInfo[];
+  methods: Set<string>;
+}
+
+interface FunctionSig {
+  name: string;
+  params: Array<{
+    name: string;
+    mode: 'val' | 'ptr' | 'ref' | 'structPtr' | 'arr';
+    isFloat: boolean;
+  }>;
+}
+
+/**
+ * Decode C character literal (e.g. 'A' -> 65, '\n' -> 10, '\0' -> 0)
+ */
+function charLiteralToCode(lit: string): number {
+  const inner = lit.slice(1, -1);
+  if (inner === '\\n') return 10;
+  if (inner === '\\t') return 9;
+  if (inner === '\\r') return 13;
+  if (inner === '\\0') return 0;
+  if (inner === '\\\\') return 92;
+  if (inner === "\\'") return 39;
+  if (inner === '\\"') return 34;
+  return inner.charCodeAt(0) || 0;
+}
+
+/**
+ * Main C/C++ -> JS Transpiler class
+ */
+export class CTranspiler {
+  private tokens: Token[];
+  private pos = 0;
+  private userTypes = new Set<string>();
+  private typeAliases = new Map<string, string>();
+  private structs = new Map<string, StructDef>();
+  private functions = new Map<string, FunctionSig>();
+  private floatVars = new Set<string>();
+  private charArrVars = new Set<string>();
+  private scalarPtrVars = new Set<string>();
+  private refVars = new Set<string>();
+  private outOfClassMethods: Array<{ className: string; code: string }> = [];
+
+  constructor(code: string) {
+    this.tokens = tokenize(code);
+  }
+
+  private peek(offset = 0): Token | undefined {
+    return this.tokens[this.pos + offset];
+  }
+
+  private next(): Token {
+    return this.tokens[this.pos++];
+  }
+
+  private eof(): boolean {
+    return this.pos >= this.tokens.length;
+  }
+
+  private match(val: string): boolean {
+    if (this.peek()?.value === val) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private findMatching(startIdx: number, open: string, close: string): number {
+    let depth = 0;
+    for (let i = startIdx; i < this.tokens.length; i++) {
+      if (this.tokens[i].value === open) depth++;
+      else if (this.tokens[i].value === close) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return this.tokens.length - 1;
+  }
+
+  private isTypeKeyword(word: string): boolean {
+    return (
+      PRIMITIVE_TYPES.has(word) ||
+      TYPE_QUALIFIERS.has(word) ||
+      STL_CONTAINERS.has(word) ||
+      this.userTypes.has(word) ||
+      this.typeAliases.has(word) ||
+      word === 'struct' ||
+      word === 'union' ||
+      word === 'enum' ||
+      word === 'class' ||
+      word === 'typename'
+    );
+  }
+
+  /**
+   * Pass 1: Pre-scan all struct/class/enum/typedef names and function signatures
+   * so forward references and call-by-reference/pointer calls work anywhere.
+   */
+  private prescan(): void {
+    let i = 0;
+    const toks = this.tokens;
+    while (i < toks.length) {
+      const t = toks[i];
+
+      // typedef ... Alias;
+      if (t.value === 'typedef') {
+        if (toks[i + 1]?.value === 'struct' || toks[i + 1]?.value === 'union' || toks[i + 1]?.value === 'enum') {
+          let j = i + 2;
+          if (toks[j]?.type === 'ident') {
+            this.userTypes.add(toks[j].value);
+            j++;
+          }
+          if (toks[j]?.value === '{') {
+            j = this.findMatching(j, '{', '}') + 1;
+          }
+          if (toks[j]?.type === 'ident') {
+            this.userTypes.add(toks[j].value);
+          }
+          i = j + 1;
+          continue;
+        } else {
+          // Simple typedef e.g. typedef long long ll;
+          let j = i + 1;
+          const parts: string[] = [];
+          while (j < toks.length && toks[j].value !== ';') {
+            parts.push(toks[j].value);
+            j++;
+          }
+          if (parts.length >= 2) {
+            const alias = parts[parts.length - 1];
+            const target = parts.slice(0, -1).join(' ');
+            this.typeAliases.set(alias, target);
+            this.userTypes.add(alias);
+          }
+          i = j + 1;
+          continue;
+        }
+      }
+
+      // struct/class/union/enum Name
+      if (t.value === 'struct' || t.value === 'class' || t.value === 'union' || t.value === 'enum') {
+        if (toks[i + 1]?.type === 'ident' && (toks[i + 2]?.value === '{' || toks[i + 2]?.value === ':' || toks[i + 2]?.value === ';')) {
+          this.userTypes.add(toks[i + 1].value);
+        }
+      }
+
+      i++;
+    }
+
+    // Prescan function signatures at top level for pointer/reference parameter awareness
+    i = 0;
+    let braceDepth = 0;
+    while (i < toks.length) {
+      if (toks[i].value === '{') {
+        braceDepth++;
+        i++;
+        continue;
+      }
+      if (toks[i].value === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        i++;
+        continue;
+      }
+      if (braceDepth === 0 && toks[i].type === 'ident' && this.isTypeKeyword(toks[i].value)) {
+        // Look ahead for `ident (` before `;` or `{`
+        let j = i;
+        while (j < toks.length && ![';', '{', '(', '}'].includes(toks[j].value)) {
+          if (toks[j].value === '<') {
+            j = this.skipTemplateArgs(j);
+            continue;
+          }
+          j++;
+        }
+        if (toks[j]?.value === '(' && j > i && toks[j - 1]?.type === 'ident') {
+          const fnName = toks[j - 1].value;
+          const closeParen = this.findMatching(j, '(', ')');
+          const afterParen = toks[closeParen + 1]?.value;
+          if ((afterParen === '{' || afterParen === ';') && !CONTROL_KEYWORDS.has(fnName)) {
+            const params = this.parseParamList(toks.slice(j + 1, closeParen));
+            this.functions.set(fnName, { name: fnName, params });
+          }
+        }
+      }
+      i++;
+    }
+  }
+
+  private skipTemplateArgs(startIdx: number): number {
+    let depth = 0;
+    let i = startIdx;
+    while (i < this.tokens.length) {
+      if (this.tokens[i].value === '<') depth++;
+      else if (this.tokens[i].value === '>') {
+        depth--;
+        if (depth === 0) return i + 1;
+      } else if (this.tokens[i].value === '>>') {
+        depth -= 2;
+        if (depth <= 0) return i + 1;
+      } else if (this.tokens[i].value === ';' || this.tokens[i].value === '{') {
+        return startIdx + 1;
+      }
+      i++;
+    }
+    return startIdx + 1;
+  }
+
+  private parseParamList(paramToks: Token[]): FunctionSig['params'] {
+    if (paramToks.length === 0) return [];
+    if (paramToks.length === 1 && paramToks[0].value === 'void') return [];
+
+    // Split by top-level commas
+    const groups: Token[][] = [];
+    let cur: Token[] = [];
+    let depth = 0;
+    for (const t of paramToks) {
+      if (t.value === '(' || t.value === '[' || t.value === '<') depth++;
+      else if (t.value === ')' || t.value === ']' || t.value === '>') depth = Math.max(0, depth - 1);
+      if (t.value === ',' && depth === 0) {
+        groups.push(cur);
+        cur = [];
+      } else {
+        cur.push(t);
+      }
+    }
+    if (cur.length > 0) groups.push(cur);
+
+    const params: FunctionSig['params'] = [];
+    for (const g of groups) {
+      // Remove default value `= expr` for signature analysis
+      const eqIdx = g.findIndex((t) => t.value === '=');
+      const declPart = eqIdx >= 0 ? g.slice(0, eqIdx) : g;
+      if (declPart.length === 0) continue;
+
+      const isArr = declPart.some((t) => t.value === '[');
+      const hasAmp = declPart.some((t) => t.value === '&');
+      const starCount = declPart.filter((t) => t.value === '*').length;
+      const isFloat = declPart.some((t) => t.value === 'float' || t.value === 'double');
+      const hasUserStruct = declPart.some(
+        (t) => t.value === 'struct' || (this.userTypes.has(t.value) && !this.typeAliases.has(t.value))
+      );
+      const hasSTL = declPart.some((t) => STL_CONTAINERS.has(t.value));
+
+      // Parameter name is the last ident before any `[`
+      let nameIdx = declPart.length - 1;
+      while (nameIdx >= 0 && (declPart[nameIdx].value === ']' || declPart[nameIdx].value === '[' || declPart[nameIdx].type === 'number')) {
+        nameIdx--;
+      }
+      let name = '';
+      if (nameIdx >= 0 && declPart[nameIdx].type === 'ident' && !this.isTypeKeyword(declPart[nameIdx].value)) {
+        name = declPart[nameIdx].value;
+      } else {
+        name = `__p${params.length}`;
+      }
+
+      let mode: 'val' | 'ptr' | 'ref' | 'structPtr' | 'arr' = 'val';
+      if (isArr) mode = 'arr';
+      else if (hasAmp && !hasSTL && !hasUserStruct) mode = 'ref';
+      else if (hasAmp && (hasSTL || hasUserStruct)) mode = 'val'; // JS objects/vectors already pass by reference
+      else if (starCount >= 2) mode = 'ptr'; // e.g. Node **headRef
+      else if (starCount === 1 && hasUserStruct) mode = 'structPtr'; // e.g. Node *head
+      else if (starCount === 1 && declPart.some((t) => t.value === 'char')) mode = 'arr'; // char *str
+      else if (starCount === 1) mode = 'ptr'; // int *a
+
+      params.push({ name, mode, isFloat });
+    }
+    return params;
+  }
+
+  /**
+   * Compile entire C/C++ token stream to executable JS.
+   */
+  public compile(): string {
+    this.prescan();
+    const out: string[] = [];
+
+    while (!this.eof()) {
+      const piece = this.parseTopLevelItem();
+      if (piece) out.push(piece);
+    }
+
+    if (this.outOfClassMethods.length > 0) {
+      out.push(this.outOfClassMethods.map((m) => m.code).join('\n'));
+    }
+
+    out.push('\nif (typeof __tc_main === "function") { __tc_main(); }');
+    return out.join('\n');
+  }
+
+  private parseTopLevelItem(): string {
+    const t = this.peek();
+    if (!t) return '';
+
+    // Stray semicolons
+    if (t.value === ';') {
+      this.next();
+      return '';
+    }
+
+    // template <typename T, ...> — skip template header
+    if (t.value === 'template') {
+      this.next();
+      if (this.peek()?.value === '<') {
+        this.pos = this.skipTemplateArgs(this.pos);
+      }
+      return this.parseTopLevelItem();
+    }
+
+    // enum
+    if (t.value === 'enum') {
+      return this.parseEnum();
+    }
+
+    // typedef
+    if (t.value === 'typedef') {
+      return this.parseTypedef();
+    }
+
+    // struct / union / class definition (only when followed by `{` or `Name {` or `Name :`)
+    if (
+      (t.value === 'struct' || t.value === 'union' || t.value === 'class') &&
+      this.isCompositeTypeDefinition(this.pos)
+    ) {
+      return this.parseCompositeType();
+    }
+
+    // Check if this is a function definition or prototype (or out-of-class method `Type Class::method(...)`)
+    if (this.isFunctionAt(this.pos)) {
+      return this.parseFunction();
+    }
+
+    // Otherwise global variable declaration or statement
+    return this.parseStatement();
+  }
+
+  private isCompositeTypeDefinition(idx: number): boolean {
+    let j = idx + 1;
+    if (this.tokens[j]?.type === 'ident') j++;
+    return this.tokens[j]?.value === '{' || this.tokens[j]?.value === ':';
+  }
+
+  private parseEnum(): string {
+    this.next(); // 'enum'
+    if (this.peek()?.value === 'class') this.next();
+    let enumName = '';
+    if (this.peek()?.type === 'ident') {
+      enumName = this.next().value;
+      this.userTypes.add(enumName);
+    }
+    if (!this.match('{')) {
+      while (!this.eof() && this.peek()?.value !== ';') this.next();
+      this.match(';');
+      return '';
+    }
+
+    const lines: string[] = [];
+    let counter = 0;
+    while (!this.eof() && this.peek()?.value !== '}') {
+      const nameTok = this.next();
+      if (nameTok.type !== 'ident') continue;
+      if (this.match('=')) {
+        const valToks: Token[] = [];
+        while (!this.eof() && this.peek()?.value !== ',' && this.peek()?.value !== '}') {
+          valToks.push(this.next());
+        }
+        const expr = this.compileExprTokens(valToks);
+        const asNum = Number(expr);
+        if (!Number.isNaN(asNum)) {
+          counter = asNum;
+          lines.push(`const ${nameTok.value} = ${counter};`);
+          counter++;
+        } else {
+          lines.push(`const ${nameTok.value} = ${expr};`);
+          counter++;
+        }
+      } else {
+        lines.push(`const ${nameTok.value} = ${counter++};`);
+      }
+      this.match(',');
+    }
+    this.match('}');
+    // Optional variable declared immediately after enum: enum Color { ... } c;
+    const trailingVars: string[] = [];
+    while (!this.eof() && this.peek()?.value !== ';') {
+      const vt = this.next();
+      if (vt.type === 'ident') trailingVars.push(`let ${vt.value} = 0;`);
+    }
+    this.match(';');
+    return [...lines, ...trailingVars].join('\n');
+  }
+
+  private parseTypedef(): string {
+    this.next(); // 'typedef'
+    const nextTok = this.peek();
+    if (!nextTok) return '';
+
+    if (nextTok.value === 'enum') {
+      const enumCode = this.parseEnum();
+      return enumCode;
+    }
+
+    if ((nextTok.value === 'struct' || nextTok.value === 'union') && this.isCompositeTypeDefinition(this.pos)) {
+      return this.parseCompositeType(true);
+    }
+
+    // Simple typedef: skip to `;` (alias already recorded in prescan)
+    while (!this.eof() && this.peek()?.value !== ';') this.next();
+    this.match(';');
+    return '';
+  }
+
+  /**
+   * Parses `struct`, `union`, or `class` into a clean ES6 class with per-instance properties,
+   * positional initializer support, constructors, inheritance, and method `this.` binding.
+   */
+  private parseCompositeType(fromTypedef = false): string {
+    const kind = this.next().value; // struct | union | class
+    let typeName = '';
+    if (this.peek()?.type === 'ident') {
+      typeName = this.next().value;
+    }
+
+    // Inheritance: `class Derived : public Base`
+    let baseClass = '';
+    if (this.match(':')) {
+      while (!this.eof() && this.peek()?.value !== '{') {
+        const tok = this.next();
+        if (!['public', 'private', 'protected', 'virtual', ','].includes(tok.value) && !baseClass) {
+          baseClass = tok.value;
+        }
+      }
+    }
+
+    if (!this.match('{')) {
+      while (!this.eof() && this.peek()?.value !== ';') this.next();
+      this.match(';');
+      return '';
+    }
+
+    const bodyStart = this.pos;
+    let depth = 1;
+    while (!this.eof() && depth > 0) {
+      const v = this.next().value;
+      if (v === '{') depth++;
+      else if (v === '}') depth--;
+    }
+    const bodyEnd = this.pos - 1;
+    const bodyTokens = this.tokens.slice(bodyStart, bodyEnd);
+
+    // Check for typedef alias or immediate variable instances after `}`
+    let aliasName = '';
+    const immediateVars: string[] = [];
+    if (fromTypedef) {
+      if (this.peek()?.type === 'ident') {
+        aliasName = this.next().value;
+      }
+      while (!this.eof() && this.peek()?.value !== ';') this.next();
+      this.match(';');
+    } else {
+      while (!this.eof() && this.peek()?.value !== ';') {
+        const tok = this.next();
+        if (tok.type === 'ident') immediateVars.push(tok.value);
+      }
+      this.match(';');
+    }
+
+    const finalName = typeName || aliasName || `__AnonStruct_${this.pos}`;
+    this.userTypes.add(finalName);
+    if (aliasName) this.userTypes.add(aliasName);
+
+    // Parse body tokens into fields, constructors, and methods
+    const fields: StructFieldInfo[] = [];
+    const methodNames = new Set<string>();
+    const rawMethods: Array<{
+      name: string;
+      isCtor: boolean;
+      params: Token[];
+      initList: Array<{ field: string; expr: Token[] }>;
+      body: Token[];
+      isStatic: boolean;
+    }> = [];
+
+    let bi = 0;
+    while (bi < bodyTokens.length) {
+      const bt = bodyTokens[bi];
+      if (bt.value === ';') {
+        bi++;
+        continue;
+      }
+      // Access specifiers: public:, private:, protected:
+      if ((bt.value === 'public' || bt.value === 'private' || bt.value === 'protected') && bodyTokens[bi + 1]?.value === ':') {
+        bi += 2;
+        continue;
+      }
+      // Destructor ~ClassName() { ... }
+      if (bt.value === '~') {
+        bi++;
+        while (bi < bodyTokens.length && bodyTokens[bi].value !== '{' && bodyTokens[bi].value !== ';') bi++;
+        if (bodyTokens[bi]?.value === '{') {
+          let d = 1;
+          bi++;
+          while (bi < bodyTokens.length && d > 0) {
+            if (bodyTokens[bi].value === '{') d++;
+            else if (bodyTokens[bi].value === '}') d--;
+            bi++;
+          }
+        } else {
+          bi++;
+        }
+        continue;
+      }
+
+      // Scan ahead to see if this member is a constructor, method, or field
+      let scan = bi;
+      let parenPos = -1;
+      let semiPos = -1;
+      let bracePos = -1;
+      let d = 0;
+      while (scan < bodyTokens.length) {
+        const v = bodyTokens[scan].value;
+        if (v === '(' && d === 0 && parenPos === -1) parenPos = scan;
+        if (v === '{' && d === 0 && bracePos === -1) {
+          bracePos = scan;
+          break;
+        }
+        if (v === ';' && d === 0) {
+          semiPos = scan;
+          break;
+        }
+        if (v === '(' || v === '[' || v === '{') d++;
+        else if (v === ')' || v === ']' || v === '}') d = Math.max(0, d - 1);
+        scan++;
+      }
+
+      // Constructor or Method
+      if (parenPos !== -1 && (bracePos !== -1 || (semiPos !== -1 && parenPos < semiPos))) {
+        // Find matching ')' for parenPos
+        let closeP = parenPos;
+        let pd = 0;
+        for (let k = parenPos; k < bodyTokens.length; k++) {
+          if (bodyTokens[k].value === '(') pd++;
+          else if (bodyTokens[k].value === ')') {
+            pd--;
+            if (pd === 0) {
+              closeP = k;
+              break;
+            }
+          }
+        }
+
+        const beforeParen = bodyTokens.slice(bi, parenPos);
+        const isStatic = beforeParen.some((x) => x.value === 'static');
+        const mName = beforeParen[beforeParen.length - 1]?.value || '';
+        const isCtor = mName === finalName || (aliasName !== '' && mName === aliasName);
+
+        // If prototype only (ends with `;` before `{`)
+        let afterP = closeP + 1;
+        while (afterP < bodyTokens.length && ['const', 'override', 'final'].includes(bodyTokens[afterP].value)) {
+          afterP++;
+        }
+
+        // Member initializer list `: x(a), y(b)`
+        const initList: Array<{ field: string; expr: Token[] }> = [];
+        if (isCtor && bodyTokens[afterP]?.value === ':') {
+          afterP++;
+          while (afterP < bodyTokens.length && bodyTokens[afterP].value !== '{') {
+            const fName = bodyTokens[afterP]?.value;
+            if (bodyTokens[afterP + 1]?.value === '(') {
+              let cp = afterP + 1;
+              let cpd = 0;
+              for (let k = cp; k < bodyTokens.length; k++) {
+                if (bodyTokens[k].value === '(') cpd++;
+                else if (bodyTokens[k].value === ')') {
+                  cpd--;
+                  if (cpd === 0) { cp = k; break; }
+                }
+              }
+              initList.push({ field: fName, expr: bodyTokens.slice(afterP + 2, cp) });
+              afterP = cp + 1;
+              if (bodyTokens[afterP]?.value === ',') afterP++;
+            } else {
+              afterP++;
+            }
+          }
+        }
+
+        if (bodyTokens[afterP]?.value === '{') {
+          let closeB = afterP;
+          let bd = 0;
+          for (let k = afterP; k < bodyTokens.length; k++) {
+            if (bodyTokens[k].value === '{') bd++;
+            else if (bodyTokens[k].value === '}') {
+              bd--;
+              if (bd === 0) {
+                closeB = k;
+                break;
+              }
+            }
+          }
+          if (!isCtor) methodNames.add(mName);
+          rawMethods.push({
+            name: mName,
+            isCtor,
+            params: bodyTokens.slice(parenPos + 1, closeP),
+            initList,
+            body: bodyTokens.slice(afterP + 1, closeB),
+            isStatic
+          });
+          bi = closeB + 1;
+          continue;
+        } else {
+          // Prototype inside class — record method name and advance past `;`
+          if (!isCtor && mName) methodNames.add(mName);
+          while (bi < bodyTokens.length && bodyTokens[bi].value !== ';') bi++;
+          bi++;
+          continue;
+        }
+      }
+
+      // Field declaration up to `;`
+      const endSemi = semiPos !== -1 ? semiPos : bodyTokens.length;
+      const fieldDeclToks = bodyTokens.slice(bi, endSemi);
+      this.extractStructFields(fieldDeclToks, fields);
+      bi = endSemi + 1;
+    }
+
+    const structDef: StructDef = {
+      name: finalName,
+      baseClass: baseClass || undefined,
+      fields,
+      methods: methodNames
+    };
+    this.structs.set(finalName, structDef);
+    if (aliasName && aliasName !== finalName) {
+      this.structs.set(aliasName, structDef);
+    }
+
+    const memberSet = this.getAllClassMembers(finalName);
+
+    // Build ES6 class output
+    const fieldInits = fields.map((f) => `    this.${f.name} = ${f.defaultExpr};`).join('\n');
+    const fieldOrderArray = `[${fields.map((f) => JSON.stringify(f.name)).join(', ')}]`;
+
+    const ctors = rawMethods.filter((m) => m.isCtor);
+    const methods = rawMethods.filter((m) => !m.isCtor);
+
+    let ctorCode = '';
+    if (ctors.length === 0) {
+      ctorCode = `  constructor(__init) {\n${baseClass ? '    super();\n' : ''}${fieldInits}\n    if (Array.isArray(__init)) {\n      const __fields = ${fieldOrderArray};\n      for (let __i = 0; __i < Math.min(__init.length, __fields.length); __i++) {\n        const __k = __fields[__i];\n        if (this[__k] && this[__k].__isCCharArray) this[__k].__setString(String(__init[__i]));\n        else this[__k] = __init[__i];\n      }\n    }\n  }`;
+    } else {
+      // Pick the constructor with the most parameters (or dispatch by arguments.length)
+      const mainCtor = ctors.sort((a, b) => b.params.length - a.params.length)[0];
+      const parsedParams = this.parseParamList(mainCtor.params);
+      const paramNames = parsedParams.map((p) => p.name);
+      const defaults = this.extractParamDefaults(mainCtor.params);
+      const paramSig = paramNames.map((n, idx) => (defaults[idx] ? `${n} = ${defaults[idx]}` : n)).join(', ');
+
+      const initLines = mainCtor.initList
+        .map((it) => `    this.${it.field} = ${this.compileExprTokens(it.expr)};`)
+        .join('\n');
+
+      const compiledBody = this.compileMethodBody(mainCtor.body, memberSet, new Set(paramNames));
+      ctorCode = `  constructor(${paramSig}) {\n${baseClass ? '    super();\n' : ''}${fieldInits}\n${initLines}\n    if (arguments.length > 0 || ${ctors.some((c) => c.params.length === 0) ? 'true' : 'false'}) {\n${compiledBody}\n    }\n  }`;
+    }
+
+    const methodCodes = methods.map((m) => {
+      const parsedParams = this.parseParamList(m.params);
+      const paramNames = parsedParams.map((p) => p.name);
+      const defaults = this.extractParamDefaults(m.params);
+      const paramSig = paramNames.map((n, idx) => (defaults[idx] ? `${n} = ${defaults[idx]}` : n)).join(', ');
+      const compiledBody = this.compileMethodBody(m.body, memberSet, new Set(paramNames));
+      return `  ${m.isStatic ? 'static ' : ''}${m.name}(${paramSig}) {\n    __tick();\n${compiledBody}\n  }`;
+    });
+
+    const classLines = [
+      `class ${finalName}${baseClass ? ` extends ${baseClass}` : ''} {`,
+      ctorCode,
+      ...methodCodes,
+      `}`
+    ];
+
+    if (aliasName && aliasName !== finalName) {
+      classLines.push(`const ${aliasName} = ${finalName};`);
+    }
+
+    for (const iv of immediateVars) {
+      classLines.push(`let ${iv} = new ${finalName}();`);
+    }
+
+    return classLines.join('\n');
+  }
+
+  private extractStructFields(toks: Token[], fields: StructFieldInfo[]): void {
+    if (toks.length < 2) return;
+    let i = 0;
+    let isChar = false;
+    let isFloat = false;
+    let isString = false;
+    let stlType = '';
+    let structType = '';
+
+    // Consume leading type tokens
+    while (i < toks.length) {
+      const v = toks[i].value;
+      if (v === 'char') { isChar = true; i++; }
+      else if (v === 'float' || v === 'double') { isFloat = true; i++; }
+      else if (v === 'string') { isString = true; i++; }
+      else if (STL_CONTAINERS.has(v)) {
+        stlType = v;
+        i++;
+        if (toks[i]?.value === '<') {
+          let d = 0;
+          while (i < toks.length) {
+            if (toks[i].value === '<') d++;
+            else if (toks[i].value === '>') { d--; if (d === 0) { i++; break; } }
+            else if (toks[i].value === '>>') { d -= 2; if (d <= 0) { i++; break; } }
+            i++;
+          }
+        }
+      } else if (v === 'struct' || v === 'union' || v === 'class' || v === 'enum') {
+        i++;
+        if (toks[i]?.type === 'ident') {
+          structType = toks[i].value;
+          i++;
+        }
+      } else if (PRIMITIVE_TYPES.has(v) || TYPE_QUALIFIERS.has(v)) {
+        i++;
+      } else if (this.userTypes.has(v) && !structType) {
+        structType = v;
+        i++;
+      } else {
+        break;
+      }
+    }
+
+    // Parse comma-separated declarators
+    const declToks = toks.slice(i);
+    const groups = this.splitTopLevelCommas(declToks);
+
+    for (const g of groups) {
+      if (g.length === 0) continue;
+      let gi = 0;
+      let isPtr = false;
+      while (gi < g.length && (g[gi].value === '*' || g[gi].value === '&')) {
+        if (g[gi].value === '*') isPtr = true;
+        gi++;
+      }
+      const nameTok = g[gi];
+      if (!nameTok || nameTok.type !== 'ident') continue;
+      gi++;
+
+      // Check array dimensions
+      const dims: string[] = [];
+      while (gi < g.length && g[gi].value === '[') {
+        const closeB = this.findMatchingInSlice(g, gi, '[', ']');
+        const dimExpr = this.compileExprTokens(g.slice(gi + 1, closeB));
+        dims.push(dimExpr || '32');
+        gi = closeB + 1;
+      }
+
+      // Check inline default initializer `= expr`
+      let initExpr = '';
+      if (g[gi]?.value === '=') {
+        initExpr = this.compileExprTokens(g.slice(gi + 1));
+      }
+
+      let defaultExpr = '0';
+      let isCharArr = false;
+
+      if (initExpr) {
+        defaultExpr = isChar && dims.length === 1 ? `__cstr(${dims[0]}, ${initExpr})` : initExpr;
+      } else if (isPtr) {
+        defaultExpr = 'null';
+      } else if (stlType) {
+        defaultExpr = this.stlConstructorExpr(stlType);
+      } else if (isChar && dims.length === 1) {
+        defaultExpr = `__cstr(${dims[0]})`;
+        isCharArr = true;
+      } else if (dims.length === 1) {
+        defaultExpr = structType && this.structs.has(structType)
+          ? `Array.from({ length: Number(${dims[0]}) || 16 }, () => new ${structType}())`
+          : `new Array(Number(${dims[0]}) || 16).fill(0)`;
+      } else if (dims.length === 2) {
+        defaultExpr = `Array.from({ length: Number(${dims[0]}) || 8 }, () => new Array(Number(${dims[1]}) || 8).fill(0))`;
+      } else if (isString) {
+        defaultExpr = '""';
+      } else if (isChar) {
+        defaultExpr = '0';
+      } else if (isFloat) {
+        defaultExpr = '0.0';
+      } else if (structType && this.structs.has(structType)) {
+        defaultExpr = `new ${structType}()`;
+      }
+
+      fields.push({ name: nameTok.value, defaultExpr, isFloat, isCharArr });
+    }
+  }
+
+  private stlConstructorExpr(stlType: string, argsExpr = ''): string {
+    switch (stlType) {
+      case 'vector':
+      case 'deque':
+      case 'list':
+        return `__vec(${argsExpr})`;
+      case 'stack':
+        return `__stack()`;
+      case 'queue':
+        return `__queue()`;
+      case 'priority_queue':
+        return `__pq()`;
+      case 'map':
+      case 'unordered_map':
+        return `__map()`;
+      case 'set':
+      case 'unordered_set':
+      case 'multiset':
+        return `__set()`;
+      case 'pair':
+        return `__pair(${argsExpr || '0, 0'})`;
+      default:
+        return `__vec(${argsExpr})`;
+    }
+  }
+
+  private compileMethodBody(bodyToks: Token[], members: Set<string>, paramNames: Set<string>): string {
+    // Sub-compile body tokens using a child transpiler sharing type metadata
+    const sub = new CTranspiler('');
+    sub.tokens = bodyToks;
+    sub.userTypes = new Set(this.userTypes);
+    sub.typeAliases = new Map(this.typeAliases);
+    sub.structs = new Map(this.structs);
+    sub.functions = new Map(this.functions);
+    sub.floatVars = new Set(this.floatVars);
+
+    // Collect locally declared names so we don't rewrite them to `this.x`
+    const locals = new Set<string>(paramNames);
+    const statements: string[] = [];
+    while (!sub.eof()) {
+      const stmt = sub.parseStatement(locals);
+      if (stmt) statements.push(stmt);
+    }
+
+    let code = statements.join('\n');
+    // Rewrite unqualified member identifiers to `this.member` outside strings/property accesses
+    code = this.prefixClassMembers(code, members, locals);
+    return code;
+  }
+
+  private prefixClassMembers(jsCode: string, members: Set<string>, locals: Set<string>): string {
+    if (members.size === 0) return jsCode;
+    let out = '';
+    let i = 0;
+    const len = jsCode.length;
+
+    while (i < len) {
+      const ch = jsCode[i];
+      if (ch === '"' || ch === "'" || ch === '`') {
+        const q = ch;
+        out += ch;
+        i++;
+        while (i < len) {
+          out += jsCode[i];
+          if (jsCode[i] === '\\' && i + 1 < len) {
+            out += jsCode[i + 1];
+            i += 2;
+            continue;
+          }
+          if (jsCode[i] === q) { i++; break; }
+          i++;
+        }
+        continue;
+      }
+
+      if (/[a-zA-Z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < len && /[a-zA-Z0-9_]/.test(jsCode[j])) j++;
+        const ident = jsCode.slice(i, j);
+
+        // Look behind for '.' or object key ':'
+        let prevIdx = i - 1;
+        while (prevIdx >= 0 && (jsCode[prevIdx] === ' ' || jsCode[prevIdx] === '\t')) prevIdx--;
+        const prevCh = prevIdx >= 0 ? jsCode[prevIdx] : '';
+
+        let nextIdx = j;
+        while (nextIdx < len && (jsCode[nextIdx] === ' ' || jsCode[nextIdx] === '\t')) nextIdx++;
+        const nextCh = nextIdx < len ? jsCode[nextIdx] : '';
+
+        if (
+          members.has(ident) &&
+          !locals.has(ident) &&
+          prevCh !== '.' &&
+          !(nextCh === ':' && (prevCh === '{' || prevCh === ','))
+        ) {
+          out += `this.${ident}`;
+        } else {
+          out += ident;
+        }
+        i = j;
+        continue;
+      }
+
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  /**
+   * Determines whether the tokens starting at `idx` form a function definition or prototype.
+   */
+  private isFunctionAt(idx: number): boolean {
+    let i = idx;
+    if (!this.tokens[i]) return false;
+
+    // Allow classic K&R `main() {` without return type
+    if (this.tokens[i].value === 'main' && this.tokens[i + 1]?.value === '(') {
+      return true;
+    }
+
+    if (!this.isTypeKeyword(this.tokens[i].value)) return false;
+
+    // Walk return type, pointers, template args, optional `ClassName::`
+    let seenIdent = false;
+    while (i < this.tokens.length) {
+      const v = this.tokens[i].value;
+      if (v === ';' || v === '{' || v === '}' || v === '=') return false;
+      if (v === '<') {
+        i = this.skipTemplateArgs(i);
+        continue;
+      }
+      if (v === '(') {
+        if (!seenIdent) return false;
+        const closeP = this.findMatching(i, '(', ')');
+        const after = this.tokens[closeP + 1]?.value;
+        // Function definition `{` or forward prototype `;`
+        // Note: distinguish `vector<int> v(10, 0);` (variable construction) from `int foo(int a);` (prototype)
+        if (after === '{') return true;
+        if (after === ';') {
+          const inner = this.tokens.slice(i + 1, closeP);
+          if (inner.length === 0) return true;
+          if (inner.length === 1 && inner[0].value === 'void') return true;
+          // If first token in parens is a type keyword, it's a prototype (e.g. `int fact(int n);`)
+          return this.isTypeKeyword(inner[0].value);
+        }
+        return false;
+      }
+      if (this.tokens[i].type === 'ident') seenIdent = true;
+      i++;
+    }
+    return false;
+  }
+
+  private parseFunction(): string {
+    const start = this.pos;
+    // Scan until `(`
+    let parenIdx = start;
+    while (parenIdx < this.tokens.length && this.tokens[parenIdx].value !== '(') {
+      if (this.tokens[parenIdx].value === '<') {
+        parenIdx = this.skipTemplateArgs(parenIdx);
+        continue;
+      }
+      parenIdx++;
+    }
+
+    const headerToks = this.tokens.slice(start, parenIdx);
+    const closeP = this.findMatching(parenIdx, '(', ')');
+    const paramToks = this.tokens.slice(parenIdx + 1, closeP);
+    this.pos = closeP + 1;
+
+    // Optional trailing const
+    if (this.peek()?.value === 'const') this.next();
+
+    // Forward declaration / prototype -> skip cleanly
+    if (this.match(';')) {
+      return '';
+    }
+
+    // Extract function name (and optional `ClassName::methodName`)
+    let className = '';
+    let fnName = headerToks[headerToks.length - 1]?.value || 'anonymous';
+    const scopeIdx = headerToks.findIndex((t) => t.value === '::');
+    if (scopeIdx > 0 && scopeIdx < headerToks.length - 1) {
+      className = headerToks[scopeIdx - 1].value;
+      fnName = headerToks[scopeIdx + 1].value;
+    }
+
+    // Parse body `{ ... }`
+    if (!this.match('{')) return '';
+    const bodyStart = this.pos;
+    let d = 1;
+    while (!this.eof() && d > 0) {
+      const v = this.next().value;
+      if (v === '{') d++;
+      else if (v === '}') d--;
+    }
+    const bodyToks = this.tokens.slice(bodyStart, this.pos - 1);
+
+    const parsedParams = this.parseParamList(paramToks);
+    const defaults = this.extractParamDefaults(paramToks);
+    const paramSig = parsedParams
+      .map((p, idx) => (defaults[idx] ? `${p.name} = ${defaults[idx]}` : p.name))
+      .join(', ');
+
+    // Sub-transpiler for function body with parameter scope metadata
+    const sub = new CTranspiler('');
+    sub.tokens = bodyToks;
+    sub.userTypes = new Set(this.userTypes);
+    sub.typeAliases = new Map(this.typeAliases);
+    sub.structs = new Map(this.structs);
+    sub.functions = new Map(this.functions);
+    sub.floatVars = new Set(this.floatVars);
+    sub.charArrVars = new Set(this.charArrVars);
+
+    for (const p of parsedParams) {
+      if (p.isFloat) sub.floatVars.add(p.name);
+      if (p.mode === 'ptr') sub.scalarPtrVars.add(p.name);
+      if (p.mode === 'ref') sub.refVars.add(p.name);
+    }
+
+    const bodyStmts: string[] = [];
+    const locals = new Set<string>(parsedParams.map((p) => p.name));
+    while (!sub.eof()) {
+      const s = sub.parseStatement(locals);
+      if (s) bodyStmts.push(s);
+    }
+
+    let bodyCode = bodyStmts.join('\n');
+
+    // Out-of-class C++ method definition `void Student::display() { ... }`
+    if (className && this.structs.has(className)) {
+      const memberSet = this.getAllClassMembers(className);
+      bodyCode = this.prefixClassMembers(bodyCode, memberSet, locals);
+      this.outOfClassMethods.push({
+        className,
+        code: `${className}.prototype.${fnName} = function(${paramSig}) {\n  __enter(); __tick();\n  try {\n${bodyCode}\n  } finally { __leave(); }\n};`
+      });
+      return '';
+    }
+
+    const jsName = fnName === 'main' ? '__tc_main' : fnName;
+    return `function ${jsName}(${paramSig}) {\n  __enter(); __tick();\n  try {\n${bodyCode}\n  } finally { __leave(); }\n}`;
+  }
+
+  private getAllClassMembers(className: string): Set<string> {
+    const members = new Set<string>();
+    const visited = new Set<string>();
+    let cur: string | undefined = className;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const def = this.structs.get(cur);
+      if (!def) break;
+      for (const f of def.fields) members.add(f.name);
+      for (const m of def.methods) members.add(m);
+      cur = def.baseClass;
+    }
+    return members;
+  }
+
+  private extractParamDefaults(paramToks: Token[]): Array<string | undefined> {
+    if (paramToks.length === 0) return [];
+    const groups = this.splitTopLevelCommas(paramToks);
+    return groups.map((g) => {
+      const eqIdx = g.findIndex((t) => t.value === '=');
+      if (eqIdx === -1) return undefined;
+      return this.compileExprTokens(g.slice(eqIdx + 1));
+    });
+  }
+
+  /**
+   * Parse a single C/C++ statement (block, if, for, while, do-while, switch, decl, or expr).
+   */
+  public parseStatement(locals?: Set<string>): string {
+    const t = this.peek();
+    if (!t) return '';
+
+    if (t.value === ';') {
+      this.next();
+      return '';
+    }
+
+    // Block `{ ... }`
+    if (t.value === '{') {
+      return this.parseBlock(locals);
+    }
+
+    // Control flow
+    if (t.value === 'if') return this.parseIf(locals);
+    if (t.value === 'for') return this.parseFor(locals);
+    if (t.value === 'while') return this.parseWhile(locals);
+    if (t.value === 'do') return this.parseDoWhile(locals);
+    if (t.value === 'switch') return this.parseSwitch(locals);
+    if (t.value === 'case') {
+      this.next();
+      const exprToks: Token[] = [];
+      while (!this.eof() && this.peek()?.value !== ':') exprToks.push(this.next());
+      this.match(':');
+      return `case ${this.compileExprTokens(exprToks)}:`;
+    }
+    if (t.value === 'default' && this.peek(1)?.value === ':') {
+      this.next();
+      this.next();
+      return 'default:';
+    }
+    if (t.value === 'break' || t.value === 'continue') {
+      const kw = this.next().value;
+      this.match(';');
+      return `${kw};`;
+    }
+    if (t.value === 'return') {
+      this.next();
+      if (this.match(';')) return 'return;';
+      const exprToks = this.consumeUntilSemicolon();
+      return `return ${this.compileExprTokens(exprToks)};`;
+    }
+
+    // Local struct/enum/typedef inside function
+    if (t.value === 'enum') return this.parseEnum();
+    if (t.value === 'typedef') return this.parseTypedef();
+    if ((t.value === 'struct' || t.value === 'union' || t.value === 'class') && this.isCompositeTypeDefinition(this.pos)) {
+      return this.parseCompositeType();
+    }
+
+    // delete / delete[]
+    if (t.value === 'delete') {
+      this.consumeUntilSemicolon();
+      return '';
+    }
+
+    // Variable declaration check
+    if (this.isDeclarationAt(this.pos)) {
+      return this.parseVariableDeclaration(locals);
+    }
+
+    // Expression statement up to `;`
+    const exprToks = this.consumeUntilSemicolon();
+    if (exprToks.length === 0) return '';
+    return `${this.compileExprTokens(exprToks)};`;
+  }
+
+  private parseBlock(locals?: Set<string>): string {
+    this.match('{');
+    const stmts: string[] = [];
+    while (!this.eof() && this.peek()?.value !== '}') {
+      const s = this.parseStatement(locals);
+      if (s) stmts.push(s);
+    }
+    this.match('}');
+    return `{\n${stmts.join('\n')}\n}`;
+  }
+
+  private parseIf(locals?: Set<string>): string {
+    this.next(); // 'if'
+    this.match('(');
+    const condClose = this.findMatching(this.pos - 1, '(', ')');
+    const condToks = this.tokens.slice(this.pos, condClose);
+    this.pos = condClose + 1;
+
+    const thenStmt = this.parseStatement(locals);
+    let elsePart = '';
+    if (this.match('else')) {
+      elsePart = ` else ${this.parseStatement(locals)}`;
+    }
+    return `if (${this.compileExprTokens(condToks)}) ${thenStmt}${elsePart}`;
+  }
+
+  private parseFor(locals?: Set<string>): string {
+    this.next(); // 'for'
+    this.match('(');
+    const closeP = this.findMatching(this.pos - 1, '(', ')');
+    const headerToks = this.tokens.slice(this.pos, closeP);
+    this.pos = closeP + 1;
+
+    // Check for C++ range-based for loop: `for (auto x : vec)` or `for (int &x : arr)`
+    let colonIdx = -1;
+    let depth = 0;
+    let hasSemi = false;
+    for (let i = 0; i < headerToks.length; i++) {
+      const v = headerToks[i].value;
+      if (v === '(' || v === '[' || v === '<') depth++;
+      else if (v === ')' || v === ']' || v === '>') depth = Math.max(0, depth - 1);
+      if (v === ';' && depth === 0) hasSemi = true;
+      if (v === ':' && depth === 0) {
+        colonIdx = i;
+        break;
+      }
+    }
+
+    const body = this.parseStatement(locals);
+    const guardedBody = body.startsWith('{') ? `{\n__tick();\n${body.slice(1)}` : `{ __tick(); ${body} }`;
+
+    if (!hasSemi && colonIdx !== -1) {
+      const leftToks = headerToks.slice(0, colonIdx);
+      const rightToks = headerToks.slice(colonIdx + 1);
+      const varName = leftToks[leftToks.length - 1]?.value || '__item';
+      if (locals) locals.add(varName);
+      return `for (let ${varName} of ${this.compileExprTokens(rightToks)}) ${guardedBody}`;
+    }
+
+    // Standard 3-clause C for loop: split on top-level ';'
+    const parts: Token[][] = [[], [], []];
+    let pIdx = 0;
+    depth = 0;
+    for (const tok of headerToks) {
+      if (tok.value === '(' || tok.value === '[') depth++;
+      else if (tok.value === ')' || tok.value === ']') depth = Math.max(0, depth - 1);
+      if (tok.value === ';' && depth === 0 && pIdx < 2) {
+        pIdx++;
+      } else {
+        parts[pIdx].push(tok);
+      }
+    }
+
+    // Compile init clause (can be a declaration like `int i = 0, j = n - 1` or expression)
+    let initJs = '';
+    if (parts[0].length > 0) {
+      const sub = new CTranspiler('');
+      sub.tokens = [...parts[0], { type: 'punct', value: ';', line: parts[0][0].line }];
+      sub.userTypes = this.userTypes;
+      sub.typeAliases = this.typeAliases;
+      sub.structs = this.structs;
+      sub.functions = this.functions;
+      sub.floatVars = this.floatVars;
+      sub.charArrVars = this.charArrVars;
+      sub.scalarPtrVars = this.scalarPtrVars;
+      sub.refVars = this.refVars;
+      initJs = sub.parseStatement(locals).replace(/;\s*$/, '');
+    }
+
+    const condJs = parts[1].length > 0 ? this.compileExprTokens(parts[1]) : '';
+    const stepJs = parts[2].length > 0 ? this.compileExprTokens(parts[2]) : '';
+
+    return `for (${initJs}; ${condJs}; ${stepJs}) ${guardedBody}`;
+  }
+
+  private parseWhile(locals?: Set<string>): string {
+    this.next(); // 'while'
+    this.match('(');
+    const closeP = this.findMatching(this.pos - 1, '(', ')');
+    const condToks = this.tokens.slice(this.pos, closeP);
+    this.pos = closeP + 1;
+
+    const body = this.parseStatement(locals);
+    const guardedBody = body.startsWith('{') ? `{\n__tick();\n${body.slice(1)}` : `{ __tick(); ${body} }`;
+    return `while (${this.compileExprTokens(condToks)}) ${guardedBody}`;
+  }
+
+  private parseDoWhile(locals?: Set<string>): string {
+    this.next(); // 'do'
+    const body = this.parseStatement(locals);
+    const guardedBody = body.startsWith('{') ? `{\n__tick();\n${body.slice(1)}` : `{ __tick(); ${body} }`;
+    this.match('while');
+    this.match('(');
+    const closeP = this.findMatching(this.pos - 1, '(', ')');
+    const condToks = this.tokens.slice(this.pos, closeP);
+    this.pos = closeP + 1;
+    this.match(';');
+    return `do ${guardedBody} while (${this.compileExprTokens(condToks)});`;
+  }
+
+  private parseSwitch(locals?: Set<string>): string {
+    this.next(); // 'switch'
+    this.match('(');
+    const closeP = this.findMatching(this.pos - 1, '(', ')');
+    const exprToks = this.tokens.slice(this.pos, closeP);
+    this.pos = closeP + 1;
+    const body = this.parseBlock(locals);
+    return `switch (${this.compileExprTokens(exprToks)}) ${body}`;
+  }
+
+  /**
+   * Detect if current position starts a variable declaration (e.g. `int a = 5;`, `struct Node *p = NULL;`,
+   * `vector<int> v(n, 0);`, `Student s1;`, `char str[50] = "hi";`).
+   */
+  private isDeclarationAt(idx: number): boolean {
+    const t = this.tokens[idx];
+    if (!t || t.type !== 'ident') return false;
+    if (CONTROL_KEYWORDS.has(t.value) && t.value !== 'struct' && t.value !== 'union' && t.value !== 'enum' && t.value !== 'class') {
+      return false;
+    }
+
+    if (PRIMITIVE_TYPES.has(t.value) || TYPE_QUALIFIERS.has(t.value) || STL_CONTAINERS.has(t.value)) {
+      // Make sure it's not a function call like `int(x)`
+      if (this.tokens[idx + 1]?.value === '(') return false;
+      return true;
+    }
+
+    if (t.value === 'struct' || t.value === 'union' || t.value === 'enum' || t.value === 'class') {
+      return true;
+    }
+
+    if (this.userTypes.has(t.value) || this.typeAliases.has(t.value)) {
+      const next = this.tokens[idx + 1];
+      if (!next) return false;
+      // e.g. `Node *p`, `Student s1`, `ll x = 5`
+      if (next.type === 'ident' || next.value === '*' || next.value === '&') {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private parseVariableDeclaration(locals?: Set<string>): string {
+    let isChar = false;
+    let isFloat = false;
+    let isString = false;
+    let isBool = false;
+    let stlType = '';
+    let stlInner = '';
+    let structType = '';
+
+    // Consume type specifiers
+    while (!this.eof()) {
+      const tok = this.peek()!;
+      const v = tok.value;
+
+      if (v === 'char') { isChar = true; this.next(); }
+      else if (v === 'float' || v === 'double') { isFloat = true; this.next(); }
+      else if (v === 'string') { isString = true; this.next(); }
+      else if (v === 'bool') { isBool = true; this.next(); }
+      else if (STL_CONTAINERS.has(v)) {
+        stlType = v;
+        this.next();
+        if (this.peek()?.value === '<') {
+          const tStart = this.pos + 1;
+          const after = this.skipTemplateArgs(this.pos);
+          stlInner = this.tokens.slice(tStart, after - 1).map((x) => x.value).join(' ');
+          this.pos = after;
+        }
+      } else if (v === 'struct' || v === 'union' || v === 'enum' || v === 'class') {
+        this.next();
+        if (this.peek()?.type === 'ident') {
+          structType = this.next().value;
+        }
+      } else if (PRIMITIVE_TYPES.has(v) || TYPE_QUALIFIERS.has(v)) {
+        this.next();
+      } else if (this.typeAliases.has(v) && !structType) {
+        const target = this.typeAliases.get(v)!;
+        if (target.includes('float') || target.includes('double')) isFloat = true;
+        if (target.includes('char')) isChar = true;
+        this.next();
+      } else if (this.userTypes.has(v) && !structType) {
+        structType = v;
+        this.next();
+      } else {
+        break;
+      }
+    }
+
+    // Consume rest of declaration up to `;`
+    const restToks = this.consumeUntilSemicolon();
+    const declarators = this.splitTopLevelCommas(restToks);
+    const outputs: string[] = [];
+
+    for (const decl of declarators) {
+      if (decl.length === 0) continue;
+      let di = 0;
+      let starCount = 0;
+      let isRef = false;
+      while (di < decl.length && (decl[di].value === '*' || decl[di].value === '&' || decl[di].value === 'const')) {
+        if (decl[di].value === '*') starCount++;
+        if (decl[di].value === '&') isRef = true;
+        di++;
+      }
+
+      const nameTok = decl[di];
+      if (!nameTok || nameTok.type !== 'ident') continue;
+      const varName = nameTok.value;
+      di++;
+
+      if (locals) locals.add(varName);
+      if (isFloat) this.floatVars.add(varName);
+
+      // Array dimensions `[d1][d2]...`
+      const dims: string[] = [];
+      while (di < decl.length && decl[di].value === '[') {
+        const closeB = this.findMatchingInSlice(decl, di, '[', ']');
+        const inner = decl.slice(di + 1, closeB);
+        dims.push(inner.length > 0 ? this.compileExprTokens(inner) : '');
+        di = closeB + 1;
+      }
+
+      // Constructor call syntax: `Student s1("Maaz", 101)` or `vector<int> v(n, 0)`
+      let ctorArgs: Token[] | null = null;
+      if (decl[di]?.value === '(') {
+        const closeP = this.findMatchingInSlice(decl, di, '(', ')');
+        ctorArgs = decl.slice(di + 1, closeP);
+        di = closeP + 1;
+      }
+
+      // Initializer `= ...`
+      let initToks: Token[] | null = null;
+      if (decl[di]?.value === '=') {
+        initToks = decl.slice(di + 1);
+      }
+
+      // Track scalar pointers (`int *p = &x;`)
+      if (starCount > 0 && !structType && !isChar && dims.length === 0) {
+        this.scalarPtrVars.add(varName);
+      }
+      if (isRef && !stlType && !structType) {
+        this.refVars.add(varName);
+      }
+
+      // 1. STL container variable
+      if (stlType) {
+        if (stlType === 'vector' && stlInner.startsWith('vector') && ctorArgs) {
+          // 2D vector: vector<vector<int>> dp(n, vector<int>(m, 0))
+          const argGroups = this.splitTopLevelCommas(ctorArgs);
+          const rows = this.compileExprTokens(argGroups[0] || []);
+          const secondArg = argGroups[1] ? this.compileExprTokens(argGroups[1]) : '__vec()';
+          outputs.push(`let ${varName} = __vec(Array.from({ length: Number(${rows}) || 0 }, () => __clone(${secondArg})));`);
+        } else if (initToks && initToks[0]?.value === '{') {
+          const arrJs = this.compileBraceInit(initToks);
+          outputs.push(`let ${varName} = ${this.stlConstructorExpr(stlType, arrJs)};`);
+        } else if (ctorArgs) {
+          const argGroups = this.splitTopLevelCommas(ctorArgs).map((g) => this.compileExprTokens(g));
+          outputs.push(`let ${varName} = ${this.stlConstructorExpr(stlType, argGroups.join(', '))};`);
+        } else if (initToks) {
+          outputs.push(`let ${varName} = __clone(${this.compileExprTokens(initToks)});`);
+        } else {
+          outputs.push(`let ${varName} = ${this.stlConstructorExpr(stlType)};`);
+        }
+        continue;
+      }
+
+      // 2. Mutable C-string: `char str[50]` or `char str[] = "hello"`
+      if (isChar && dims.length === 1) {
+        this.charArrVars.add(varName);
+        const cap = dims[0] || '256';
+        if (initToks) {
+          if (initToks[0]?.value === '{') {
+            outputs.push(`let ${varName} = __cstr(${cap}, ${this.compileBraceInit(initToks)});`);
+          } else {
+            outputs.push(`let ${varName} = __cstr(${cap}, ${this.compileExprTokens(initToks)});`);
+          }
+        } else {
+          outputs.push(`let ${varName} = __cstr(${cap});`);
+        }
+        continue;
+      }
+
+      // 3. Array of strings: `char names[10][50]`
+      if (isChar && dims.length === 2) {
+        const rows = dims[0] || '16';
+        const cols = dims[1] || '64';
+        if (initToks && initToks[0]?.value === '{') {
+          const arrJs = this.compileBraceInit(initToks);
+          outputs.push(`let ${varName} = (${arrJs}).map(__s => __cstr(${cols}, __s));`);
+        } else {
+          outputs.push(`let ${varName} = Array.from({ length: Number(${rows}) || 16 }, () => __cstr(${cols}));`);
+        }
+        continue;
+      }
+
+      // 4. 1D / 2D / 3D Numeric or Struct Arrays
+      if (dims.length >= 1) {
+        if (initToks && initToks[0]?.value === '{') {
+          let arrJs = this.compileBraceInit(initToks);
+          // Zero-pad fixed-size 1D/2D arrays like `int freq[26] = {0};` or `int dp[10][10] = {0};`
+          if (dims.length === 1 && dims[0]) {
+            outputs.push(
+              `let ${varName} = (() => { const __a = ${arrJs}; const __n = Number(${dims[0]}) || __a.length; while (__a.length < __n) __a.push(0); return __a; })();`
+            );
+          } else if (dims.length === 2 && dims[0] && dims[1]) {
+            outputs.push(
+              `let ${varName} = (() => { const __raw = ${arrJs}; const __r = Number(${dims[0]}) || __raw.length; const __c = Number(${dims[1]}) || 1; return Array.from({ length: __r }, (_, __i) => { const __row = Array.isArray(__raw[__i]) ? [...__raw[__i]] : []; while (__row.length < __c) __row.push(0); return __row; }); })();`
+            );
+          } else {
+            outputs.push(`let ${varName} = ${arrJs};`);
+          }
+        } else if (dims.length === 1) {
+          const d0 = dims[0] || '16';
+          if (structType && this.structs.has(structType) && starCount === 0) {
+            outputs.push(`let ${varName} = Array.from({ length: Number(${d0}) || 16 }, () => new ${structType}());`);
+          } else {
+            outputs.push(`let ${varName} = new Array(Number(${d0}) || 16).fill(${starCount > 0 ? 'null' : '0'});`);
+          }
+        } else if (dims.length === 2) {
+          const d0 = dims[0] || '10';
+          const d1 = dims[1] || '10';
+          outputs.push(
+            `let ${varName} = Array.from({ length: Number(${d0}) || 10 }, () => new Array(Number(${d1}) || 10).fill(0));`
+          );
+        } else {
+          const d0 = dims[0] || '4';
+          const d1 = dims[1] || '4';
+          const d2 = dims[2] || '4';
+          outputs.push(
+            `let ${varName} = Array.from({ length: Number(${d0}) || 4 }, () => Array.from({ length: Number(${d1}) || 4 }, () => new Array(Number(${d2}) || 4).fill(0)));`
+          );
+        }
+        continue;
+      }
+
+      // 5. Struct / Class instance (value vs pointer)
+      if (structType && this.structs.has(structType)) {
+        if (starCount > 0) {
+          outputs.push(`let ${varName} = ${initToks ? this.compileExprTokens(initToks) : 'null'};`);
+        } else if (ctorArgs) {
+          const argJs = this.splitTopLevelCommas(ctorArgs).map((g) => this.compileExprTokens(g)).join(', ');
+          outputs.push(`let ${varName} = new ${structType}(${argJs});`);
+        } else if (initToks) {
+          if (initToks[0]?.value === '{') {
+            outputs.push(`let ${varName} = new ${structType}(${this.compileBraceInit(initToks)});`);
+          } else {
+            outputs.push(`let ${varName} = __clone(${this.compileExprTokens(initToks)});`);
+          }
+        } else {
+          outputs.push(`let ${varName} = new ${structType}();`);
+        }
+        continue;
+      }
+
+      // 6. Standard scalar / pointer / string
+      if (initToks) {
+        const rhs = this.compileExprTokens(initToks);
+        if (isRef && !stlType && !structType) {
+          // Reference variable `int &r = x;` -> __ref
+          outputs.push(`let ${varName} = __ref(() => (${rhs}), __v => (${rhs} = __v));`);
+        } else {
+          outputs.push(`let ${varName} = ${rhs};`);
+        }
+      } else {
+        const def = starCount > 0 ? 'null' : isString ? '""' : isBool ? 'false' : isFloat ? '0.0' : '0';
+        outputs.push(`let ${varName} = ${def};`);
+      }
+    }
+
+    return outputs.join('\n');
+  }
+
+  private compileBraceInit(toks: Token[]): string {
+    if (toks.length === 0) return '[]';
+    // Strip outer `{` and `}`
+    const inner = toks[0]?.value === '{' && toks[toks.length - 1]?.value === '}' ? toks.slice(1, -1) : toks;
+    const parts = this.splitTopLevelCommas(inner);
+    const mapped = parts
+      .filter((p) => p.length > 0)
+      .map((p) => (p[0]?.value === '{' ? this.compileBraceInit(p) : this.compileExprTokens(p)));
+    return `[${mapped.join(', ')}]`;
+  }
+
+  private consumeUntilSemicolon(): Token[] {
+    const out: Token[] = [];
+    let depth = 0;
+    while (!this.eof()) {
+      const t = this.peek()!;
+      if (t.value === ';' && depth === 0) {
+        this.next();
+        break;
+      }
+      if (t.value === '(' || t.value === '{' || t.value === '[') depth++;
+      else if (t.value === ')' || t.value === '}' || t.value === ']') {
+        if (depth === 0) break;
+        depth--;
+      }
+      out.push(this.next());
+    }
+    return out;
+  }
+
+  private splitTopLevelCommas(toks: Token[]): Token[][] {
+    const groups: Token[][] = [];
+    let cur: Token[] = [];
+    let depth = 0;
+    for (const t of toks) {
+      if (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<') depth++;
+      else if (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>') depth = Math.max(0, depth - 1);
+      if (t.value === ',' && depth === 0) {
+        groups.push(cur);
+        cur = [];
+      } else {
+        cur.push(t);
+      }
+    }
+    if (cur.length > 0) groups.push(cur);
+    return groups;
+  }
+
+  private findMatchingInSlice(toks: Token[], startIdx: number, open: string, close: string): number {
+    let depth = 0;
+    for (let i = startIdx; i < toks.length; i++) {
+      if (toks[i].value === open) depth++;
+      else if (toks[i].value === close) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return toks.length - 1;
+  }
+
+  /**
+   * Compile any C/C++ expression token list to valid, C-accurate JS!
+   */
+  public compileExprTokens(toks: Token[]): string {
+    if (toks.length === 0) return '';
+
+    // 1. Handle C++ `cout << ...` expression
+    if (toks[0]?.value === 'cout' && toks[1]?.value === '<<') {
+      const parts = this.splitTopLevelOp(toks.slice(2), '<<');
+      const compiled = parts.map((p) => this.compileExprTokens(p));
+      return `__cout(${compiled.join(', ')})`;
+    }
+
+    // 2. Handle C++ `cin >> ...` expression
+    if (toks[0]?.value === 'cin' && toks[1]?.value === '>>') {
+      const parts = this.splitTopLevelOp(toks.slice(2), '>>');
+      const targets = parts.map((p) => {
+        const targetExpr = this.compileExprTokens(p);
+        const rawName = p.map((x) => x.value).join('');
+        const hint = this.floatVars.has(rawName) ? 'float' : this.charArrVars.has(rawName) ? 'string' : '';
+        return `{ name: ${JSON.stringify(rawName)}, hintType: ${JSON.stringify(hint)}, get: () => (${targetExpr}), set: (__v) => { ${targetExpr} = __v; } }`;
+      });
+      return `__cin([${targets.join(', ')}])`;
+    }
+
+    // 3. Handle `x /= y` (C integer division assignment)
+    const divEqIdx = this.findTopLevelOp(toks, '/=');
+    if (divEqIdx !== -1) {
+      const lhsToks = toks.slice(0, divEqIdx);
+      const rhsToks = toks.slice(divEqIdx + 1);
+      const lhs = this.compileExprTokens(lhsToks);
+      const rhs = this.compileExprTokens(rhsToks);
+      const isFloat = this.exprLooksFloat(lhsToks) || this.exprLooksFloat(rhsToks);
+      return isFloat ? `(${lhs} /= (${rhs}))` : `(${lhs} = __cdiv(${lhs}, (${rhs}), true))`;
+    }
+
+    // 4. Handle dereference assignment `*ptr = expr` or `*ptr += expr`
+    if (toks[0]?.value === '*' && toks.length >= 3) {
+      const assignOps = ['=', '+=', '-=', '*=', '/=', '%='];
+      for (const aop of assignOps) {
+        const aIdx = this.findTopLevelOp(toks, aop);
+        if (aIdx !== -1) {
+          const ptrExpr = this.compileExprTokens(toks.slice(1, aIdx));
+          const rhsExpr = this.compileExprTokens(toks.slice(aIdx + 1));
+          if (aop === '=') {
+            return `__setDeref(${ptrExpr}, ${rhsExpr})`;
+          }
+          const baseOp = aop[0];
+          if (baseOp === '/') {
+            return `__setDeref(${ptrExpr}, __cdiv(__deref(${ptrExpr}), ${rhsExpr}, true))`;
+          }
+          return `__setDeref(${ptrExpr}, __deref(${ptrExpr}) ${baseOp} (${rhsExpr}))`;
+        }
+      }
+    }
+
+    // 5. Handle binary division `/` at top level when safe (not inside nested assignments/comparisons)
+    // We handle `/` inline during token rendering so precedence is 100% preserved!
+    return this.renderExprStream(toks);
+  }
+
+  private findTopLevelOp(toks: Token[], op: string): number {
+    let depth = 0;
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].value;
+      if (v === '(' || v === '[' || v === '{') depth++;
+      else if (v === ')' || v === ']' || v === '}') depth = Math.max(0, depth - 1);
+      else if (v === op && depth === 0) return i;
+    }
+    return -1;
+  }
+
+  private splitTopLevelOp(toks: Token[], op: string): Token[][] {
+    const parts: Token[][] = [];
+    let cur: Token[] = [];
+    let depth = 0;
+    for (const t of toks) {
+      if (t.value === '(' || t.value === '[' || t.value === '{') depth++;
+      else if (t.value === ')' || t.value === ']' || t.value === '}') depth = Math.max(0, depth - 1);
+      if (t.value === op && depth === 0) {
+        parts.push(cur);
+        cur = [];
+      } else {
+        cur.push(t);
+      }
+    }
+    if (cur.length > 0) parts.push(cur);
+    return parts;
+  }
+
+  private exprLooksFloat(toks: Token[]): boolean {
+    for (const t of toks) {
+      if (t.type === 'number' && (t.value.includes('.') || t.value.includes('e') || t.value.includes('E'))) {
+        return true;
+      }
+      if (t.type === 'ident') {
+        if (t.value === 'float' || t.value === 'double' || this.floatVars.has(t.value)) return true;
+        if (['sqrt', 'pow', 'sin', 'cos', 'tan', 'log', 'log10', 'exp', 'fabs', 'atof', 'stod', 'M_PI', 'M_E'].includes(t.value)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Core expression stream compiler with full handling of:
+   * - `scanf`, `sscanf`, `getline`, `swap`, `sizeof`, `malloc`, `new`
+   * - C casts `(float)x`, `(int)x`, `(struct Node*)malloc(...)`, `static_cast<double>(x)`
+   * - Arrow `->` to `.`, char literals & char arithmetic, integer division `/`
+   * - Address-of `&x`, dereference `*p`, C++ reference params
+   */
+  private renderExprStream(toks: Token[]): string {
+    // First pass: transform token stream into JS segments
+    const out: string[] = [];
+    let i = 0;
+
+    while (i < toks.length) {
+      const t = toks[i];
+      const next = toks[i + 1];
+
+      // 1. Arrow operator `->` => `.`
+      if (t.value === '->') {
+        out.push('.');
+        i++;
+        continue;
+      }
+
+      // 2. `scanf(...)` or `sscanf(...)`
+      if ((t.value === 'scanf' || t.value === 'sscanf') && next?.value === '(') {
+        const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
+        const args = this.splitTopLevelCommas(toks.slice(i + 2, closeP));
+        if (t.value === 'scanf' && args.length >= 1) {
+          const fmt = this.compileExprTokens(args[0]);
+          const targets = args.slice(1).map((arg) => {
+            const clean = arg[0]?.value === '&' ? arg.slice(1) : arg;
+            const targetExpr = this.compileExprTokens(clean);
+            const rawName = clean.map((x) => x.value).join('');
+            return `{ name: ${JSON.stringify(rawName)}, get: () => (${targetExpr}), set: (__v) => { ${targetExpr} = __v; } }`;
+          });
+          out.push(`__scanf(${fmt}, [${targets.join(', ')}])`);
+        } else if (t.value === 'sscanf' && args.length >= 2) {
+          const src = this.compileExprTokens(args[0]);
+          const fmt = this.compileExprTokens(args[1]);
+          const targets = args.slice(2).map((arg) => {
+            const clean = arg[0]?.value === '&' ? arg.slice(1) : arg;
+            const targetExpr = this.compileExprTokens(clean);
+            const rawName = clean.map((x) => x.value).join('');
+            return `{ name: ${JSON.stringify(rawName)}, get: () => (${targetExpr}), set: (__v) => { ${targetExpr} = __v; } }`;
+          });
+          out.push(`__sscanf(${src}, ${fmt}, [${targets.join(', ')}])`);
+        }
+        i = closeP + 1;
+        continue;
+      }
+
+      // 3. `getline(cin, s)`
+      if (t.value === 'getline' && next?.value === '(') {
+        const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
+        const args = this.splitTopLevelCommas(toks.slice(i + 2, closeP));
+        if (args.length >= 2) {
+          const targetExpr = this.compileExprTokens(args[1]);
+          const rawName = args[1].map((x) => x.value).join('');
+          out.push(`__getline(null, { name: ${JSON.stringify(rawName)}, get: () => (${targetExpr}), set: (__v) => { ${targetExpr} = __v; } })`);
+          i = closeP + 1;
+          continue;
+        }
+      }
+
+      // 4. Built-in C++ `swap(a, b)` (only when user hasn't defined custom swap() and args aren't &ptr)
+      if (t.value === 'swap' && next?.value === '(' && !this.functions.has('swap')) {
+        const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
+        const args = this.splitTopLevelCommas(toks.slice(i + 2, closeP));
+        if (args.length === 2 && args[0][0]?.value !== '&' && args[1][0]?.value !== '&') {
+          const a = this.compileExprTokens(args[0]);
+          const b = this.compileExprTokens(args[1]);
+          out.push(`swap(__ref(() => (${a}), __v => (${a} = __v)), __ref(() => (${b}), __v => (${b} = __v)))`);
+          i = closeP + 1;
+          continue;
+        }
+      }
+
+      // 5. `sizeof(...)`
+      if (t.value === 'sizeof' && next?.value === '(') {
+        const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
+        const inner = toks.slice(i + 2, closeP);
+        const looksLikeType = inner.length > 0 && this.isTypeKeyword(inner[0].value);
+        if (looksLikeType) {
+          const typeStr = inner.map((x) => x.value).join(' ');
+          out.push(`__sizeof(${JSON.stringify(typeStr)})`);
+        } else {
+          out.push(`__sizeof(${this.compileExprTokens(inner)})`);
+        }
+        i = closeP + 1;
+        continue;
+      }
+
+      // 6. C++ `new Type(...)` or `new Type[n]`
+      if (t.value === 'new' && next?.type === 'ident') {
+        const typeName = next.value;
+        const afterType = toks[i + 2];
+        if (afterType?.value === '[') {
+          const closeB = this.findMatchingInSlice(toks, i + 2, '[', ']');
+          const sizeExpr = this.compileExprTokens(toks.slice(i + 3, closeB));
+          if (typeName === 'char') {
+            out.push(`__cstr(${sizeExpr})`);
+          } else if (this.structs.has(typeName)) {
+            out.push(`Array.from({ length: Number(${sizeExpr}) || 0 }, () => new ${typeName}())`);
+          } else {
+            out.push(`new Array(Number(${sizeExpr}) || 0).fill(0)`);
+          }
+          i = closeB + 1;
+          continue;
+        } else if (afterType?.value === '(') {
+          const closeP = this.findMatchingInSlice(toks, i + 2, '(', ')');
+          const args = this.splitTopLevelCommas(toks.slice(i + 3, closeP)).map((g) => this.compileExprTokens(g));
+          if (this.structs.has(typeName)) {
+            out.push(`new ${typeName}(${args.join(', ')})`);
+          } else {
+            out.push(`(${args[0] || '0'})`);
+          }
+          i = closeP + 1;
+          continue;
+        } else {
+          if (this.structs.has(typeName)) {
+            out.push(`new ${typeName}()`);
+          } else {
+            out.push(`0`);
+          }
+          i += 2;
+          continue;
+        }
+      }
+
+      // 7. C++ `static_cast<Type>(expr)` / `reinterpret_cast` / `const_cast`
+      if ((t.value === 'static_cast' || t.value === 'dynamic_cast' || t.value === 'const_cast' || t.value === 'reinterpret_cast') && next?.value === '<') {
+        let j = i + 2;
+        let d = 1;
+        const typeToks: Token[] = [];
+        while (j < toks.length && d > 0) {
+          if (toks[j].value === '<') d++;
+          else if (toks[j].value === '>') { d--; if (d === 0) break; }
+          typeToks.push(toks[j]);
+          j++;
+        }
+        if (toks[j + 1]?.value === '(') {
+          const closeP = this.findMatchingInSlice(toks, j + 1, '(', ')');
+          const inner = this.compileExprTokens(toks.slice(j + 2, closeP));
+          out.push(this.wrapCast(typeToks, inner));
+          i = closeP + 1;
+          continue;
+        }
+      }
+
+      // 8. C-style cast `(int)expr`, `(float)x`, `(double)(a + b)`, `(struct Node*)malloc(...)`
+      if (t.value === '(') {
+        const closeP = this.findMatchingInSlice(toks, i, '(', ')');
+        const inside = toks.slice(i + 1, closeP);
+        if (this.isTypeCastSpec(inside) && closeP + 1 < toks.length) {
+          const afterCast = toks[closeP + 1];
+          // Ensure what follows can be a cast operand (not `;`, `)`, `,`, binary op)
+          if (
+            afterCast.type === 'ident' ||
+            afterCast.type === 'number' ||
+            afterCast.type === 'char' ||
+            afterCast.value === '(' ||
+            afterCast.value === '*' ||
+            afterCast.value === '-' ||
+            afterCast.value === '!'
+          ) {
+            const { operandToks, endIdx } = this.extractUnaryOperand(toks, closeP + 1);
+            const operandJs = this.compileExprTokens(operandToks);
+            out.push(this.wrapCast(inside, operandJs));
+            i = endIdx;
+            continue;
+          }
+        }
+        // Regular parenthesized expression
+        out.push(`(${this.compileExprTokens(inside)})`);
+        i = closeP + 1;
+        continue;
+      }
+
+      // 9. STL temporary constructor inside expression, e.g. `vector<int>(m, 0)`
+      if (STL_CONTAINERS.has(t.value) && next?.value === '<') {
+        let j = i + 2;
+        let d = 1;
+        while (j < toks.length && d > 0) {
+          if (toks[j].value === '<') d++;
+          else if (toks[j].value === '>') d--;
+          else if (toks[j].value === '>>') d -= 2;
+          j++;
+        }
+        if (toks[j]?.value === '(') {
+          const closeP = this.findMatchingInSlice(toks, j, '(', ')');
+          const args = this.splitTopLevelCommas(toks.slice(j + 1, closeP)).map((g) => this.compileExprTokens(g));
+          out.push(this.stlConstructorExpr(t.value, args.join(', ')));
+          i = closeP + 1;
+          continue;
+        }
+      }
+
+      // 10. Function call with known `ref` parameters or `initgraph(&gd, ...)`
+      if (t.type === 'ident' && next?.value === '(' && !CONTROL_KEYWORDS.has(t.value)) {
+        const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
+        const argGroups = this.splitTopLevelCommas(toks.slice(i + 2, closeP));
+        const sig = this.functions.get(t.value);
+        const compiledArgs = argGroups.map((arg, idx) => {
+          const pInfo = sig?.params[idx];
+          if (pInfo?.mode === 'ref') {
+            const expr = this.compileExprTokens(arg);
+            return `__ref(() => (${expr}), __v => (${expr} = __v))`;
+          }
+          // Handle `&var` passed to pointer param or initgraph
+          if (arg[0]?.value === '&' && arg.length >= 2) {
+            const target = this.compileExprTokens(arg.slice(1));
+            return `__ref(() => (${target}), __v => (${target} = __v))`;
+          }
+          return this.compileExprTokens(arg);
+        });
+        out.push(`${t.value}(${compiledArgs.join(', ')})`);
+        i = closeP + 1;
+        continue;
+      }
+
+      // 11. Unary address-of `&x` (when not bitwise AND)
+      if (t.value === '&' && this.isUnaryContext(toks, i)) {
+        const { operandToks, endIdx } = this.extractUnaryOperand(toks, i + 1);
+        const target = this.compileExprTokens(operandToks);
+        out.push(`__ref(() => (${target}), __v => (${target} = __v))`);
+        i = endIdx;
+        continue;
+      }
+
+      // 12. Unary dereference `*p` (when not multiplication)
+      if (t.value === '*' && this.isUnaryContext(toks, i)) {
+        const { operandToks, endIdx } = this.extractUnaryOperand(toks, i + 1);
+        const ptr = this.compileExprTokens(operandToks);
+        out.push(`__deref(${ptr})`);
+        i = endIdx;
+        continue;
+      }
+
+      // 13. C++ reference variable read/write inside function body
+      if (t.type === 'ident' && this.refVars.has(t.value)) {
+        // Check if followed by assignment `r = expr`
+        const afterTok = toks[i + 1];
+        if (afterTok && ['=', '+=', '-=', '*=', '/=', '%='].includes(afterTok.value)) {
+          // Handled naturally if we rewrite `r = ...`
+          const rhsToks = toks.slice(i + 2);
+          const rhs = this.compileExprTokens(rhsToks);
+          if (afterTok.value === '=') {
+            out.push(`${t.value}.set(${rhs})`);
+          } else {
+            const op = afterTok.value[0];
+            out.push(`${t.value}.set(${t.value}.get() ${op} (${rhs}))`);
+          }
+          break;
+        }
+        if (afterTok?.value === '++') {
+          out.push(`((() => { const __o = ${t.value}.get(); ${t.value}.set(__o + 1); return __o; })())`);
+          i += 2;
+          continue;
+        }
+        if (afterTok?.value === '--') {
+          out.push(`((() => { const __o = ${t.value}.get(); ${t.value}.set(__o - 1); return __o; })())`);
+          i += 2;
+          continue;
+        }
+        out.push(`${t.value}.get()`);
+        i++;
+        continue;
+      }
+
+      // 14. Character literal `'\0'` -> `0`, and char arithmetic / comparison (`c - '0'`, `c >= 'a'`)
+      if (t.type === 'char') {
+        const code = charLiteralToCode(t.value);
+        if (code === 0) {
+          out.push('0');
+        } else {
+          // Check if adjacent to arithmetic or relational op (`+`, `-`, `<`, `<=`, `>`, `>=`, `==`, `!=`)
+          const prevTok = toks[i - 1];
+          const nextTok = toks[i + 1];
+          const charOps = new Set(['+', '-', '<', '<=', '>', '>=', '==', '!=']);
+          if ((prevTok && charOps.has(prevTok.value)) || (nextTok && charOps.has(nextTok.value))) {
+            // Convert previous emitted token if it was just an operand before the op
+            if (prevTok && charOps.has(prevTok.value) && out.length >= 2) {
+              const opStr = out.pop()!;
+              const prevOperand = out.pop()!;
+              out.push(`__charCode(${prevOperand})`, opStr, String(code));
+            } else {
+              out.push(String(code));
+              if (nextTok && charOps.has(nextTok.value)) {
+                out.push(nextTok.value);
+                const { operandToks, endIdx } = this.extractUnaryOperand(toks, i + 2);
+                out.push(`__charCode(${this.compileExprTokens(operandToks)})`);
+                i = endIdx;
+                continue;
+              }
+            }
+          } else {
+            out.push(t.value);
+          }
+        }
+        i++;
+        continue;
+      }
+
+      // 15. Integer division `/` between two operands when neither looks float
+      if (t.value === '/' && out.length > 0 && i + 1 < toks.length) {
+        const { operandToks: rhsToks, endIdx } = this.extractUnaryOperand(toks, i + 1);
+        const lhsJs = out.pop()!;
+        const rhsJs = this.compileExprTokens(rhsToks);
+        const lhsLooksFloat =
+          /\d+\.\d+/.test(lhsJs) ||
+          lhsJs.startsWith('Number(') ||
+          Array.from(this.floatVars).some((fv) => new RegExp(`\\b${fv}\\b`).test(lhsJs));
+        const rhsLooksFloat = this.exprLooksFloat(rhsToks);
+        if (lhsLooksFloat || rhsLooksFloat) {
+          out.push(`(${lhsJs} / ${rhsJs})`);
+        } else {
+          out.push(`__cdiv(${lhsJs}, ${rhsJs}, true)`);
+        }
+        i = endIdx;
+        continue;
+      }
+
+      // 16. Bracket index `[expr]`
+      if (t.value === '[') {
+        const closeB = this.findMatchingInSlice(toks, i, '[', ']');
+        const inner = this.compileExprTokens(toks.slice(i + 1, closeB));
+        const prevPiece = out.pop() || '';
+        out.push(`${prevPiece}[${inner}]`);
+        i = closeB + 1;
+        continue;
+      }
+
+      // 17. Dot property access `.field` — glue to previous operand so division / unary captures full `a.b`
+      if (t.value === '.' && next?.type === 'ident') {
+        const prevPiece = out.pop() || '';
+        out.push(`${prevPiece}.${next.value}`);
+        i += 2;
+        continue;
+      }
+
+      // Default token passthrough
+      out.push(t.value);
+      i++;
+    }
+
+    return out.join(' ');
+  }
+
+  private isUnaryContext(toks: Token[], idx: number): boolean {
+    if (idx === 0) return true;
+    const prev = toks[idx - 1];
+    if (!prev) return true;
+    if (prev.type === 'op' && prev.value !== '++' && prev.value !== '--') return true;
+    if (prev.type === 'punct' && ['(', '[', '{', ',', ';', ':', '?'].includes(prev.value)) return true;
+    if (prev.type === 'ident' && ['return', 'case', 'throw'].includes(prev.value)) return true;
+    return false;
+  }
+
+  private isTypeCastSpec(toks: Token[]): boolean {
+    if (toks.length === 0) return false;
+    for (const t of toks) {
+      if (t.value === '*' || t.value === '&') continue;
+      if (!this.isTypeKeyword(t.value)) return false;
+    }
+    return true;
+  }
+
+  private wrapCast(typeToks: Token[], operandJs: string): string {
+    const joined = typeToks.map((t) => t.value).join(' ');
+    if (joined.includes('*')) {
+      // Pointer cast like `(struct Node*)malloc(...)` or `(int*)calloc(...)` -> pass through!
+      return `(${operandJs})`;
+    }
+    if (joined.includes('float') || joined.includes('double')) {
+      return `Number(${operandJs})`;
+    }
+    if (joined.includes('char')) {
+      return `String.fromCharCode(__charCode(${operandJs}))`;
+    }
+    if (joined.includes('bool')) {
+      return `Boolean(${operandJs})`;
+    }
+    if (joined.includes('int') || joined.includes('long') || joined.includes('short') || joined.includes('unsigned') || joined.includes('size_t')) {
+      return `Math.trunc(__charCode(${operandJs}))`;
+    }
+    return `(${operandJs})`;
+  }
+
+  private extractUnaryOperand(toks: Token[], startIdx: number): { operandToks: Token[]; endIdx: number } {
+    let i = startIdx;
+    // Leading unary prefix ops
+    while (i < toks.length && ['+', '-', '!', '~', '*', '&', '++', '--'].includes(toks[i].value)) {
+      i++;
+    }
+
+    if (i >= toks.length) return { operandToks: toks.slice(startIdx), endIdx: toks.length };
+
+    if (toks[i].value === '(') {
+      const closeP = this.findMatchingInSlice(toks, i, '(', ')');
+      i = closeP + 1;
+    } else {
+      i++;
+    }
+
+    // Trailing postfix chains: `a[i]`, `a.b`, `a->b`, `fn(x)`, `a++`
+    while (i < toks.length) {
+      const v = toks[i].value;
+      if (v === '(') {
+        i = this.findMatchingInSlice(toks, i, '(', ')') + 1;
+      } else if (v === '[') {
+        i = this.findMatchingInSlice(toks, i, '[', ']') + 1;
+      } else if ((v === '.' || v === '->') && toks[i + 1]?.type === 'ident') {
+        i += 2;
+      } else if (v === '++' || v === '--') {
+        i++;
+      } else {
+        break;
+      }
+    }
+
+    return { operandToks: toks.slice(startIdx, i), endIdx: i };
+  }
+}
