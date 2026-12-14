@@ -197,11 +197,8 @@ int main() {
                   <div className="w-10 h-10 rounded-lg bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-300 font-bold shrink-0">
                     <GraduationCap size={20} />
                   </div>
-                  <div className="text-xs">
-                    <div className="text-neutral-400">Created by <strong className="text-white">Maaz Patwekar</strong></div>
-                    <div className="text-amber-400 font-semibold mt-0.5">
-                      {compilerSubtitle}
-                    </div>
+                  <div className="text-sm text-neutral-300">
+                    Developed by <strong className="text-amber-400 font-bold">Maaz Patwekar</strong>
                   </div>
                 </div>
               </div>

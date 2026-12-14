@@ -327,14 +327,44 @@ interface StructFieldInfo {
   defaultExpr: string;
   isFloat: boolean;
   isCharArr: boolean;
+  isStatic?: boolean;
 }
 
 interface StructDef {
   name: string;
   baseClass?: string;
+  baseClasses: string[];
   fields: StructFieldInfo[];
+  staticFields: Set<string>;
+  staticMethods: Set<string>;
   methods: Set<string>;
+  hasCopyCtor: boolean;
 }
+
+const OP_METHOD_MAP: Record<string, string> = {
+  '+': '__op_add',
+  '-': '__op_sub',
+  '*': '__op_mul',
+  '/': '__op_div',
+  '==': '__op_eq',
+  '!=': '__op_ne',
+  '<': '__op_lt',
+  '>': '__op_gt',
+  '<=': '__op_le',
+  '>=': '__op_ge'
+};
+
+const OP_HELPER_MAP: Record<string, string> = {
+  '+': '__add',
+  '-': '__sub',
+  '*': '__mul',
+  '==': '__eq',
+  '!=': '__ne',
+  '<': '__lt',
+  '>': '__gt',
+  '<=': '__le',
+  '>=': '__ge'
+};
 
 interface FunctionSig {
   name: string;
@@ -374,6 +404,9 @@ export class CTranspiler {
   private charArrVars = new Set<string>();
   private scalarPtrVars = new Set<string>();
   private refVars = new Set<string>();
+  private structInstanceVars = new Set<string>();
+  private structPtrVars = new Set<string>();
+  private overloadedOps = new Set<string>();
   private outOfClassMethods: Array<{ className: string; code: string }> = [];
 
   constructor(code: string) {
@@ -476,6 +509,14 @@ export class CTranspiler {
       if (t.value === 'struct' || t.value === 'class' || t.value === 'union' || t.value === 'enum') {
         if (toks[i + 1]?.type === 'ident' && (toks[i + 2]?.value === '{' || toks[i + 2]?.value === ':' || toks[i + 2]?.value === ';')) {
           this.userTypes.add(toks[i + 1].value);
+        }
+      }
+
+      // Pre-scan C++ operator overloads (`operator+`, `operator==`, etc.)
+      if (t.value === 'operator' && i + 1 < toks.length) {
+        const opVal = toks[i + 1].value;
+        if (OP_METHOD_MAP[opVal]) {
+          this.overloadedOps.add(opVal);
         }
       }
 
@@ -663,8 +704,52 @@ export class CTranspiler {
       return this.parseFunction();
     }
 
+    // Check for out-of-class static member initialization: `int Account::totalAccounts = 0;`
+    if (this.isStaticMemberInitAt(this.pos)) {
+      return this.parseStaticMemberInit();
+    }
+
     // Otherwise global variable declaration or statement
     return this.parseStatement();
+  }
+
+  private isStaticMemberInitAt(idx: number): boolean {
+    let i = idx;
+    if (!this.tokens[i] || !this.isTypeKeyword(this.tokens[i].value)) return false;
+    while (i < this.tokens.length) {
+      const v = this.tokens[i].value;
+      if (v === ';' || v === '{' || v === '}' || v === '(') return false;
+      if (v === '<') {
+        i = this.skipTemplateArgs(i);
+        continue;
+      }
+      if (v === '::' && i > idx && i + 1 < this.tokens.length) {
+        const cls = this.tokens[i - 1];
+        const mem = this.tokens[i + 1];
+        if (cls.type === 'ident' && mem.type === 'ident' && this.userTypes.has(cls.value)) {
+          const afterMem = this.tokens[i + 2]?.value;
+          if (afterMem === '=' || afterMem === ';' || afterMem === '[') return true;
+        }
+      }
+      i++;
+    }
+    return false;
+  }
+
+  private parseStaticMemberInit(): string {
+    const start = this.pos;
+    const toks = this.consumeUntilSemicolon();
+    const scopeIdx = toks.findIndex((t) => t.value === '::');
+    if (scopeIdx <= 0 || scopeIdx + 1 >= toks.length) return '';
+    const className = toks[scopeIdx - 1].value;
+    const fieldName = toks[scopeIdx + 1].value;
+    const eqIdx = toks.findIndex((t, idx) => idx > scopeIdx + 1 && t.value === '=');
+    if (eqIdx !== -1) {
+      const rhs = this.compileExprTokens(toks.slice(eqIdx + 1));
+      return `${className}.${fieldName} = ${rhs};`;
+    }
+    void start;
+    return `${className}.${fieldName} = ${className}.${fieldName} ?? 0;`;
   }
 
   private isCompositeTypeDefinition(idx: number): boolean {
@@ -754,16 +839,22 @@ export class CTranspiler {
       typeName = this.next().value;
     }
 
-    // Inheritance: `class Derived : public Base`
-    let baseClass = '';
+    // Inheritance: `class Derived : public Base1, public Base2`
+    const baseClasses: string[] = [];
     if (this.match(':')) {
       while (!this.eof() && this.peek()?.value !== '{') {
+        if (this.peek()?.value === '<') {
+          this.pos = this.skipTemplateArgs(this.pos);
+          continue;
+        }
         const tok = this.next();
-        if (!['public', 'private', 'protected', 'virtual', ','].includes(tok.value) && !baseClass) {
-          baseClass = tok.value;
+        if (!['public', 'private', 'protected', 'virtual', ','].includes(tok.value) && tok.type === 'ident') {
+          baseClasses.push(tok.value);
         }
       }
     }
+    const baseClass = baseClasses[0] || '';
+    const extraBases = baseClasses.slice(1);
 
     if (!this.match('{')) {
       while (!this.eof() && this.peek()?.value !== ';') this.next();
@@ -805,9 +896,11 @@ export class CTranspiler {
     // Parse body tokens into fields, constructors, and methods
     const fields: StructFieldInfo[] = [];
     const methodNames = new Set<string>();
+    const staticMethodNames = new Set<string>();
     const rawMethods: Array<{
       name: string;
       isCtor: boolean;
+      isCopyCtor: boolean;
       params: Token[];
       initList: Array<{ field: string; expr: Token[] }>;
       body: Token[];
@@ -824,6 +917,23 @@ export class CTranspiler {
       // Access specifiers: public:, private:, protected:
       if ((bt.value === 'public' || bt.value === 'private' || bt.value === 'protected') && bodyTokens[bi + 1]?.value === ':') {
         bi += 2;
+        continue;
+      }
+      // Friend declarations: `friend void auditAccount(const Account& acc);` or `friend class X;`
+      if (bt.value === 'friend') {
+        let fd = 0;
+        while (bi < bodyTokens.length) {
+          const fv = bodyTokens[bi].value;
+          if (fv === '{') fd++;
+          else if (fv === '}') {
+            fd--;
+            if (fd === 0) { bi++; break; }
+          } else if (fv === ';' && fd === 0) {
+            bi++;
+            break;
+          }
+          bi++;
+        }
         continue;
       }
       // Destructor ~ClassName() { ... }
@@ -866,7 +976,7 @@ export class CTranspiler {
         scan++;
       }
 
-      // Constructor or Method
+      // Constructor, Destructor, Operator, or Method
       if (parenPos !== -1 && (bracePos !== -1 || (semiPos !== -1 && parenPos < semiPos))) {
         // Find matching ')' for parenPos
         let closeP = parenPos;
@@ -883,28 +993,82 @@ export class CTranspiler {
         }
 
         const beforeParen = bodyTokens.slice(bi, parenPos);
-        const isStatic = beforeParen.some((x) => x.value === 'static');
-        const mName = beforeParen[beforeParen.length - 1]?.value || '';
-        const isCtor = mName === finalName || (aliasName !== '' && mName === aliasName);
 
-        // If prototype only (ends with `;` before `{`)
+        // Skip virtual or overridden destructors (`virtual ~BankService() {}`, `~Account() override { ... }`)
+        if (beforeParen.some((x) => x.value === '~')) {
+          let afterD = closeP + 1;
+          while (afterD < bodyTokens.length && bodyTokens[afterD].value !== '{' && bodyTokens[afterD].value !== ';') {
+            afterD++;
+          }
+          if (bodyTokens[afterD]?.value === '{') {
+            let bd = 1;
+            afterD++;
+            while (afterD < bodyTokens.length && bd > 0) {
+              if (bodyTokens[afterD].value === '{') bd++;
+              else if (bodyTokens[afterD].value === '}') bd--;
+              afterD++;
+            }
+            bi = afterD;
+          } else {
+            bi = afterD + 1;
+          }
+          continue;
+        }
+
+        const isStatic = beforeParen.some((x) => x.value === 'static');
+        let mName = beforeParen[beforeParen.length - 1]?.value || '';
+
+        // Operator overloading: `Account operator+(const Account& other) const`
+        const opKwIdx = beforeParen.findIndex((x) => x.value === 'operator');
+        if (opKwIdx !== -1 && opKwIdx + 1 < beforeParen.length) {
+          const opSym = beforeParen.slice(opKwIdx + 1).map((x) => x.value).join('');
+          if (OP_METHOD_MAP[opSym]) {
+            mName = OP_METHOD_MAP[opSym];
+            this.overloadedOps.add(opSym);
+          } else {
+            mName = `__op_custom_${bi}`;
+          }
+        }
+
+        const isCtor = opKwIdx === -1 && (mName === finalName || (aliasName !== '' && mName === aliasName));
+        const paramSlice = bodyTokens.slice(parenPos + 1, closeP);
+        const paramGroups = this.splitTopLevelCommas(paramSlice);
+        const isCopyCtor =
+          isCtor &&
+          paramGroups.length === 1 &&
+          paramGroups[0].some((x) => x.value === finalName || (aliasName !== '' && x.value === aliasName));
+
+        // Skip trailing qualifiers (`const`, `override`, `final`, `noexcept`)
         let afterP = closeP + 1;
-        while (afterP < bodyTokens.length && ['const', 'override', 'final'].includes(bodyTokens[afterP].value)) {
+        while (afterP < bodyTokens.length && ['const', 'override', 'final', 'noexcept'].includes(bodyTokens[afterP].value)) {
           afterP++;
         }
 
-        // Member initializer list `: x(a), y(b)`
+        // Pure virtual `= 0;`, `= default;`, `= delete;`
+        if (bodyTokens[afterP]?.value === '=') {
+          if (!isCtor && mName) {
+            methodNames.add(mName);
+            if (isStatic) staticMethodNames.add(mName);
+          }
+          while (afterP < bodyTokens.length && bodyTokens[afterP].value !== ';') afterP++;
+          bi = afterP + 1;
+          continue;
+        }
+
+        // Member initializer list `: Base(a, b), x(c), y(d)`
         const initList: Array<{ field: string; expr: Token[] }> = [];
         if (isCtor && bodyTokens[afterP]?.value === ':') {
           afterP++;
           while (afterP < bodyTokens.length && bodyTokens[afterP].value !== '{') {
             const fName = bodyTokens[afterP]?.value;
-            if (bodyTokens[afterP + 1]?.value === '(') {
+            if (bodyTokens[afterP + 1]?.value === '(' || bodyTokens[afterP + 1]?.value === '{') {
+              const openCh = bodyTokens[afterP + 1].value;
+              const closeCh = openCh === '(' ? ')' : '}';
               let cp = afterP + 1;
               let cpd = 0;
               for (let k = cp; k < bodyTokens.length; k++) {
-                if (bodyTokens[k].value === '(') cpd++;
-                else if (bodyTokens[k].value === ')') {
+                if (bodyTokens[k].value === openCh) cpd++;
+                else if (bodyTokens[k].value === closeCh) {
                   cpd--;
                   if (cpd === 0) { cp = k; break; }
                 }
@@ -931,11 +1095,15 @@ export class CTranspiler {
               }
             }
           }
-          if (!isCtor) methodNames.add(mName);
+          if (!isCtor && mName) {
+            methodNames.add(mName);
+            if (isStatic) staticMethodNames.add(mName);
+          }
           rawMethods.push({
             name: mName,
             isCtor,
-            params: bodyTokens.slice(parenPos + 1, closeP),
+            isCopyCtor,
+            params: paramSlice,
             initList,
             body: bodyTokens.slice(afterP + 1, closeB),
             isStatic
@@ -944,7 +1112,10 @@ export class CTranspiler {
           continue;
         } else {
           // Prototype inside class — record method name and advance past `;`
-          if (!isCtor && mName) methodNames.add(mName);
+          if (!isCtor && mName) {
+            methodNames.add(mName);
+            if (isStatic) staticMethodNames.add(mName);
+          }
           while (bi < bodyTokens.length && bodyTokens[bi].value !== ';') bi++;
           bi++;
           continue;
@@ -958,11 +1129,22 @@ export class CTranspiler {
       bi = endSemi + 1;
     }
 
+    const instanceFields = fields.filter((f) => !f.isStatic);
+    const staticFieldsList = fields.filter((f) => f.isStatic);
+    const staticFieldSet = new Set(staticFieldsList.map((f) => f.name));
+    const ctors = rawMethods.filter((m) => m.isCtor);
+    const methods = rawMethods.filter((m) => !m.isCtor);
+    const hasCopyCtor = ctors.some((c) => c.isCopyCtor);
+
     const structDef: StructDef = {
       name: finalName,
       baseClass: baseClass || undefined,
+      baseClasses,
       fields,
-      methods: methodNames
+      staticFields: staticFieldSet,
+      staticMethods: staticMethodNames,
+      methods: methodNames,
+      hasCopyCtor
     };
     this.structs.set(finalName, structDef);
     if (aliasName && aliasName !== finalName) {
@@ -970,48 +1152,193 @@ export class CTranspiler {
     }
 
     const memberSet = this.getAllClassMembers(finalName);
+    const staticMemberMap = this.getStaticMemberMap(finalName);
+    const classFloatFields = this.getClassFloatFields(finalName);
+
+    // Extra mixin base class instance fields (for multiple inheritance)
+    const mixinFieldInits: string[] = [];
+    for (const eb of extraBases) {
+      const ebDef = this.structs.get(eb);
+      if (ebDef) {
+        for (const f of ebDef.fields) {
+          if (!f.isStatic) mixinFieldInits.push(`    this.${f.name} = ${f.defaultExpr};`);
+        }
+      }
+    }
 
     // Build ES6 class output
-    const fieldInits = fields.map((f) => `    this.${f.name} = ${f.defaultExpr};`).join('\n');
-    const fieldOrderArray = `[${fields.map((f) => JSON.stringify(f.name)).join(', ')}]`;
+    const staticFieldDecls = staticFieldsList.map((f) => `  static ${f.name} = ${f.defaultExpr};`);
+    const fieldInits = [...mixinFieldInits, ...instanceFields.map((f) => `    this.${f.name} = ${f.defaultExpr};`)].join('\n');
+    const fieldOrderArray = `[${instanceFields.map((f) => JSON.stringify(f.name)).join(', ')}]`;
 
-    const ctors = rawMethods.filter((m) => m.isCtor);
-    const methods = rawMethods.filter((m) => !m.isCtor);
+    const buildCtorBlock = (c: typeof ctors[number], bindFromArgs: boolean) => {
+      const parsedParams = this.parseParamList(c.params);
+      const paramNames = parsedParams.map((p) => p.name);
+      const defaults = this.extractParamDefaults(c.params);
+      const paramBinds = bindFromArgs
+        ? paramNames
+            .map((n, idx) =>
+              defaults[idx]
+                ? `      let ${n} = __args[${idx}] !== undefined ? __args[${idx}] : ${defaults[idx]};`
+                : `      let ${n} = __args[${idx}];`
+            )
+            .join('\n')
+        : '';
+
+      const superInit = baseClass ? c.initList.find((it) => it.field === baseClass) : undefined;
+      const superCall = baseClass
+        ? superInit
+          ? `      super(${this.splitTopLevelCommas(superInit.expr).map((a) => this.compileExprTokens(a)).join(', ')});`
+          : '      super();'
+        : '';
+
+      const initLines = c.initList
+        .filter((it) => !baseClasses.includes(it.field))
+        .map((it) => `      this.${it.field} = ${this.compileExprTokens(it.expr)};`)
+        .join('\n');
+
+      const compiledBody = this.compileMethodBody(
+        c.body,
+        memberSet,
+        new Set(paramNames),
+        staticMemberMap,
+        classFloatFields
+      );
+
+      return [paramBinds, superCall, fieldInits, initLines, compiledBody].filter(Boolean).join('\n');
+    };
 
     let ctorCode = '';
     if (ctors.length === 0) {
       ctorCode = `  constructor(__init) {\n${baseClass ? '    super();\n' : ''}${fieldInits}\n    if (Array.isArray(__init)) {\n      const __fields = ${fieldOrderArray};\n      for (let __i = 0; __i < Math.min(__init.length, __fields.length); __i++) {\n        const __k = __fields[__i];\n        if (this[__k] && this[__k].__isCCharArray) this[__k].__setString(String(__init[__i]));\n        else this[__k] = __init[__i];\n      }\n    }\n  }`;
-    } else {
-      // Pick the constructor with the most parameters (or dispatch by arguments.length)
-      const mainCtor = ctors.sort((a, b) => b.params.length - a.params.length)[0];
-      const parsedParams = this.parseParamList(mainCtor.params);
+    } else if (ctors.length === 1 && !ctors[0].isCopyCtor) {
+      const only = ctors[0];
+      const parsedParams = this.parseParamList(only.params);
       const paramNames = parsedParams.map((p) => p.name);
-      const defaults = this.extractParamDefaults(mainCtor.params);
+      const defaults = this.extractParamDefaults(only.params);
       const paramSig = paramNames.map((n, idx) => (defaults[idx] ? `${n} = ${defaults[idx]}` : n)).join(', ');
-
-      const initLines = mainCtor.initList
+      const minArgs = defaults.filter((d) => d === undefined).length;
+      const superInit = baseClass ? only.initList.find((it) => it.field === baseClass) : undefined;
+      const superCall = baseClass
+        ? superInit
+          ? `    super(${this.splitTopLevelCommas(superInit.expr).map((a) => this.compileExprTokens(a)).join(', ')});`
+          : '    super();'
+        : '';
+      const initLines = only.initList
+        .filter((it) => !baseClasses.includes(it.field))
         .map((it) => `    this.${it.field} = ${this.compileExprTokens(it.expr)};`)
         .join('\n');
+      const compiledBody = this.compileMethodBody(
+        only.body,
+        memberSet,
+        new Set(paramNames),
+        staticMemberMap,
+        classFloatFields
+      );
+      if (minArgs > 0) {
+        ctorCode = `  constructor(${paramSig}) {\n    if (arguments.length === 0) {\n${baseClass ? '      super();\n' : ''}${fieldInits}\n      return;\n    }\n${superCall}\n${fieldInits}\n${initLines}\n${compiledBody}\n  }`;
+      } else {
+        ctorCode = `  constructor(${paramSig}) {\n${superCall}\n${fieldInits}\n${initLines}\n${compiledBody}\n  }`;
+      }
+    } else {
+      // Multi-constructor dispatcher: Copy Constructor -> Exact Arity -> Default-Param Range -> Fallback
+      const branches: string[] = [];
+      const copyCtor = ctors.find((c) => c.isCopyCtor);
+      if (copyCtor) {
+        branches.push(
+          `    if (__args.length === 1 && __args[0] instanceof ${finalName}) {\n${buildCtorBlock(copyCtor, true)}\n    }`
+        );
+      }
 
-      const compiledBody = this.compileMethodBody(mainCtor.body, memberSet, new Set(paramNames));
-      ctorCode = `  constructor(${paramSig}) {\n${baseClass ? '    super();\n' : ''}${fieldInits}\n${initLines}\n    if (arguments.length > 0 || ${ctors.some((c) => c.params.length === 0) ? 'true' : 'false'}) {\n${compiledBody}\n    }\n  }`;
+      const regularCtors = ctors.filter((c) => !c.isCopyCtor);
+      for (const rc of regularCtors) {
+        const parsedParams = this.parseParamList(rc.params);
+        const defaults = this.extractParamDefaults(rc.params);
+        const maxArgs = parsedParams.length;
+        const minArgs = defaults.filter((d) => d === undefined).length;
+        const cond =
+          minArgs === maxArgs
+            ? `__args.length === ${maxArgs}`
+            : `__args.length >= ${minArgs} && __args.length <= ${maxArgs}`;
+        const kw = branches.length === 0 ? 'if' : 'else if';
+        branches.push(`    ${kw} (${cond}) {\n${buildCtorBlock(rc, true)}\n    }`);
+      }
+
+      branches.push(`    else {\n${baseClass ? '      super();\n' : ''}${fieldInits}\n    }`);
+      ctorCode = `  constructor(...__args) {\n${branches.join('\n')}\n  }`;
     }
 
-    const methodCodes = methods.map((m) => {
-      const parsedParams = this.parseParamList(m.params);
-      const paramNames = parsedParams.map((p) => p.name);
-      const defaults = this.extractParamDefaults(m.params);
-      const paramSig = paramNames.map((n, idx) => (defaults[idx] ? `${n} = ${defaults[idx]}` : n)).join(', ');
-      const compiledBody = this.compileMethodBody(m.body, memberSet, new Set(paramNames));
-      return `  ${m.isStatic ? 'static ' : ''}${m.name}(${paramSig}) {\n    __tick();\n${compiledBody}\n  }`;
-    });
+    // Group methods by name + staticness to support C++ Method Overloading
+    const methodGroups = new Map<string, typeof methods>();
+    for (const m of methods) {
+      const key = `${m.isStatic ? 'static:' : 'inst:'}${m.name}`;
+      if (!methodGroups.has(key)) methodGroups.set(key, []);
+      methodGroups.get(key)!.push(m);
+    }
+
+    const methodCodes: string[] = [];
+    for (const [, group] of methodGroups) {
+      if (group.length === 1) {
+        const m = group[0];
+        const parsedParams = this.parseParamList(m.params);
+        const paramNames = parsedParams.map((p) => p.name);
+        const defaults = this.extractParamDefaults(m.params);
+        const paramSig = paramNames.map((n, idx) => (defaults[idx] ? `${n} = ${defaults[idx]}` : n)).join(', ');
+        const compiledBody = this.compileMethodBody(
+          m.body,
+          memberSet,
+          new Set(paramNames),
+          staticMemberMap,
+          classFloatFields
+        );
+        methodCodes.push(`  ${m.isStatic ? 'static ' : ''}${m.name}(${paramSig}) {\n    __tick();\n${compiledBody}\n  }`);
+      } else {
+        const isStatic = group[0].isStatic;
+        const baseName = group[0].name;
+        const dispatchChecks: string[] = [];
+        const recv = isStatic ? finalName : 'this';
+
+        group.forEach((m, idx) => {
+          const parsedParams = this.parseParamList(m.params);
+          const paramNames = parsedParams.map((p) => p.name);
+          const defaults = this.extractParamDefaults(m.params);
+          const paramSig = paramNames.map((n, pi) => (defaults[pi] ? `${n} = ${defaults[pi]}` : n)).join(', ');
+          const compiledBody = this.compileMethodBody(
+            m.body,
+            memberSet,
+            new Set(paramNames),
+            staticMemberMap,
+            classFloatFields
+          );
+          const ovName = `__ov_${baseName}_${idx}`;
+          methodCodes.push(`  ${isStatic ? 'static ' : ''}${ovName}(${paramSig}) {\n    __tick();\n${compiledBody}\n  }`);
+
+          const maxArgs = parsedParams.length;
+          const minArgs = defaults.filter((d) => d === undefined).length;
+          const cond =
+            minArgs === maxArgs
+              ? `__args.length === ${maxArgs}`
+              : `__args.length >= ${minArgs} && __args.length <= ${maxArgs}`;
+          dispatchChecks.push(`    if (${cond}) return ${recv}.${ovName}(...__args);`);
+        });
+
+        methodCodes.push(
+          `  ${isStatic ? 'static ' : ''}${baseName}(...__args) {\n${dispatchChecks.join('\n')}\n    return ${recv}.__ov_${baseName}_0(...__args);\n  }`
+        );
+      }
+    }
 
     const classLines = [
       `class ${finalName}${baseClass ? ` extends ${baseClass}` : ''} {`,
+      ...staticFieldDecls,
       ctorCode,
       ...methodCodes,
       `}`
     ];
+
+    if (extraBases.length > 0) {
+      classLines.push(`__applyMixins(${finalName}, [${extraBases.join(', ')}]);`);
+    }
 
     if (aliasName && aliasName !== finalName) {
       classLines.push(`const ${aliasName} = ${finalName};`);
@@ -1030,13 +1357,15 @@ export class CTranspiler {
     let isChar = false;
     let isFloat = false;
     let isString = false;
+    let isStatic = false;
     let stlType = '';
     let structType = '';
 
     // Consume leading type tokens
     while (i < toks.length) {
       const v = toks[i].value;
-      if (v === 'char') { isChar = true; i++; }
+      if (v === 'static') { isStatic = true; i++; }
+      else if (v === 'char') { isChar = true; i++; }
       else if (v === 'float' || v === 'double') { isFloat = true; i++; }
       else if (v === 'string') { isString = true; i++; }
       else if (STL_CONTAINERS.has(v)) {
@@ -1126,7 +1455,7 @@ export class CTranspiler {
         defaultExpr = `new ${structType}()`;
       }
 
-      fields.push({ name: nameTok.value, defaultExpr, isFloat, isCharArr });
+      fields.push({ name: nameTok.value, defaultExpr, isFloat, isCharArr, isStatic });
     }
   }
 
@@ -1156,7 +1485,13 @@ export class CTranspiler {
     }
   }
 
-  private compileMethodBody(bodyToks: Token[], members: Set<string>, paramNames: Set<string>): string {
+  private compileMethodBody(
+    bodyToks: Token[],
+    members: Set<string>,
+    paramNames: Set<string>,
+    staticMembers: Map<string, string> = new Map(),
+    extraFloatVars: Set<string> = new Set()
+  ): string {
     // Sub-compile body tokens using a child transpiler sharing type metadata
     const sub = new CTranspiler('');
     sub.tokens = bodyToks;
@@ -1164,7 +1499,8 @@ export class CTranspiler {
     sub.typeAliases = new Map(this.typeAliases);
     sub.structs = new Map(this.structs);
     sub.functions = new Map(this.functions);
-    sub.floatVars = new Set(this.floatVars);
+    sub.floatVars = new Set([...this.floatVars, ...extraFloatVars]);
+    sub.overloadedOps = this.overloadedOps;
 
     // Collect locally declared names so we don't rewrite them to `this.x`
     const locals = new Set<string>(paramNames);
@@ -1175,13 +1511,18 @@ export class CTranspiler {
     }
 
     let code = statements.join('\n');
-    // Rewrite unqualified member identifiers to `this.member` outside strings/property accesses
-    code = this.prefixClassMembers(code, members, locals);
+    // Rewrite unqualified member identifiers to `this.member` or `ClassName.staticMember`
+    code = this.prefixClassMembers(code, members, locals, staticMembers);
     return code;
   }
 
-  private prefixClassMembers(jsCode: string, members: Set<string>, locals: Set<string>): string {
-    if (members.size === 0) return jsCode;
+  private prefixClassMembers(
+    jsCode: string,
+    members: Set<string>,
+    locals: Set<string>,
+    staticMembers: Map<string, string> = new Map()
+  ): string {
+    if (members.size === 0 && staticMembers.size === 0) return jsCode;
     let out = '';
     let i = 0;
     const len = jsCode.length;
@@ -1220,12 +1561,17 @@ export class CTranspiler {
         const nextCh = nextIdx < len ? jsCode[nextIdx] : '';
 
         if (
-          members.has(ident) &&
           !locals.has(ident) &&
           prevCh !== '.' &&
           !(nextCh === ':' && (prevCh === '{' || prevCh === ','))
         ) {
-          out += `this.${ident}`;
+          if (staticMembers.has(ident)) {
+            out += `${staticMembers.get(ident)}.${ident}`;
+          } else if (members.has(ident)) {
+            out += `this.${ident}`;
+          } else {
+            out += ident;
+          }
         } else {
           out += ident;
         }
@@ -1309,13 +1655,20 @@ export class CTranspiler {
       return '';
     }
 
-    // Extract function name (and optional `ClassName::methodName`)
+    // Extract function name (and optional `ClassName::methodName` or `ClassName::operator+`)
     let className = '';
     let fnName = headerToks[headerToks.length - 1]?.value || 'anonymous';
     const scopeIdx = headerToks.findIndex((t) => t.value === '::');
     if (scopeIdx > 0 && scopeIdx < headerToks.length - 1) {
       className = headerToks[scopeIdx - 1].value;
-      fnName = headerToks[scopeIdx + 1].value;
+      const afterScope = headerToks.slice(scopeIdx + 1);
+      if (afterScope[0]?.value === 'operator' && afterScope.length >= 2) {
+        const opSym = afterScope.slice(1).map((x) => x.value).join('');
+        fnName = OP_METHOD_MAP[opSym] || afterScope[1].value;
+        if (OP_METHOD_MAP[opSym]) this.overloadedOps.add(opSym);
+      } else {
+        fnName = headerToks[scopeIdx + 1].value;
+      }
     }
 
     // Parse body `{ ... }`
@@ -1344,6 +1697,7 @@ export class CTranspiler {
     sub.functions = new Map(this.functions);
     sub.floatVars = new Set(this.floatVars);
     sub.charArrVars = new Set(this.charArrVars);
+    sub.overloadedOps = this.overloadedOps;
 
     for (const p of parsedParams) {
       if (p.isFloat) sub.floatVars.add(p.name);
@@ -1363,7 +1717,8 @@ export class CTranspiler {
     // Out-of-class C++ method definition `void Student::display() { ... }`
     if (className && this.structs.has(className)) {
       const memberSet = this.getAllClassMembers(className);
-      bodyCode = this.prefixClassMembers(bodyCode, memberSet, locals);
+      const staticMap = this.getStaticMemberMap(className);
+      bodyCode = this.prefixClassMembers(bodyCode, memberSet, locals, staticMap);
       this.outOfClassMethods.push({
         className,
         code: `${className}.prototype.${fnName} = function(${paramSig}) {\n  __enter(); __tick();\n  try {\n${bodyCode}\n  } finally { __leave(); }\n};`
@@ -1378,16 +1733,61 @@ export class CTranspiler {
   private getAllClassMembers(className: string): Set<string> {
     const members = new Set<string>();
     const visited = new Set<string>();
-    let cur: string | undefined = className;
-    while (cur && !visited.has(cur)) {
+    const queue: string[] = [className];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur)) continue;
       visited.add(cur);
       const def = this.structs.get(cur);
-      if (!def) break;
-      for (const f of def.fields) members.add(f.name);
-      for (const m of def.methods) members.add(m);
-      cur = def.baseClass;
+      if (!def) continue;
+      for (const f of def.fields) {
+        if (!f.isStatic) members.add(f.name);
+      }
+      for (const m of def.methods) {
+        if (!def.staticMethods.has(m)) members.add(m);
+      }
+      for (const b of def.baseClasses) queue.push(b);
     }
     return members;
+  }
+
+  private getStaticMemberMap(className: string): Map<string, string> {
+    const map = new Map<string, string>();
+    const visited = new Set<string>();
+    const queue: string[] = [className];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const def = this.structs.get(cur);
+      if (!def) continue;
+      for (const sf of def.staticFields) {
+        if (!map.has(sf)) map.set(sf, cur);
+      }
+      for (const sm of def.staticMethods) {
+        if (!map.has(sm)) map.set(sm, cur);
+      }
+      for (const b of def.baseClasses) queue.push(b);
+    }
+    return map;
+  }
+
+  private getClassFloatFields(className: string): Set<string> {
+    const floats = new Set<string>();
+    const visited = new Set<string>();
+    const queue: string[] = [className];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const def = this.structs.get(cur);
+      if (!def) continue;
+      for (const f of def.fields) {
+        if (f.isFloat) floats.add(f.name);
+      }
+      for (const b of def.baseClasses) queue.push(b);
+    }
+    return floats;
   }
 
   private extractParamDefaults(paramToks: Token[]): Array<string | undefined> {
@@ -1557,6 +1957,9 @@ export class CTranspiler {
       sub.charArrVars = this.charArrVars;
       sub.scalarPtrVars = this.scalarPtrVars;
       sub.refVars = this.refVars;
+      sub.structInstanceVars = this.structInstanceVars;
+      sub.structPtrVars = this.structPtrVars;
+      sub.overloadedOps = this.overloadedOps;
       initJs = sub.parseStatement(locals).replace(/;\s*$/, '');
     }
 
@@ -1829,19 +2232,35 @@ export class CTranspiler {
 
       // 5. Struct / Class instance (value vs pointer)
       if (structType && this.structs.has(structType)) {
+        const sDef = this.structs.get(structType)!;
         if (starCount > 0) {
-          outputs.push(`let ${varName} = ${initToks ? this.compileExprTokens(initToks) : 'null'};`);
-        } else if (ctorArgs) {
-          const argJs = this.splitTopLevelCommas(ctorArgs).map((g) => this.compileExprTokens(g)).join(', ');
-          outputs.push(`let ${varName} = new ${structType}(${argJs});`);
-        } else if (initToks) {
-          if (initToks[0]?.value === '{') {
-            outputs.push(`let ${varName} = new ${structType}(${this.compileBraceInit(initToks)});`);
+          this.structPtrVars.add(varName);
+          if (initToks) {
+            // `Account* ptr1 = &sav;` -> direct JS object reference (`let ptr1 = sav;`)
+            const cleanInit = starCount === 1 && initToks[0]?.value === '&' ? initToks.slice(1) : initToks;
+            outputs.push(`let ${varName} = ${this.compileExprTokens(cleanInit)};`);
           } else {
-            outputs.push(`let ${varName} = __clone(${this.compileExprTokens(initToks)});`);
+            outputs.push(`let ${varName} = null;`);
           }
         } else {
-          outputs.push(`let ${varName} = new ${structType}();`);
+          this.structInstanceVars.add(varName);
+          if (ctorArgs) {
+            const argJs = this.splitTopLevelCommas(ctorArgs).map((g) => this.compileExprTokens(g)).join(', ');
+            outputs.push(`let ${varName} = new ${structType}(${argJs});`);
+          } else if (initToks) {
+            if (initToks[0]?.value === '{') {
+              outputs.push(`let ${varName} = new ${structType}(${this.compileBraceInit(initToks)});`);
+            } else if (sDef.hasCopyCtor) {
+              // Single lvalue invokes Copy Constructor (`Account acc2 = acc1;`), temporary expr uses C++17 copy elision (`Account j = acc1 + acc2;`)
+              const isSimpleLvalue = initToks.length === 1 && initToks[0].type === 'ident';
+              const rhs = this.compileExprTokens(initToks);
+              outputs.push(isSimpleLvalue ? `let ${varName} = new ${structType}(${rhs});` : `let ${varName} = ${rhs};`);
+            } else {
+              outputs.push(`let ${varName} = __clone(${this.compileExprTokens(initToks)});`);
+            }
+          } else {
+            outputs.push(`let ${varName} = new ${structType}();`);
+          }
         }
         continue;
       }
@@ -1980,9 +2399,153 @@ export class CTranspiler {
       }
     }
 
-    // 5. Handle binary division `/` at top level when safe (not inside nested assignments/comparisons)
-    // We handle `/` inline during token rendering so precedence is 100% preserved!
+    // 5. Handle C++ Overloaded Binary Operators with full C++ precedence preservation
+    if (this.overloadedOps.size > 0) {
+      const overloadedJs = this.tryCompileOverloadedBinary(toks);
+      if (overloadedJs !== null) return overloadedJs;
+    }
+
+    // 6. Standard expression stream compiler (handles `/`, casts, calls, pointers, etc.)
     return this.renderExprStream(toks);
+  }
+
+  /**
+   * Precedence-aware splitter for expressions containing C++ overloaded binary operators
+   * (`+`, `-`, `*`, `/`, `==`, `!=`, `<`, `>`, `<=`, `>=`).
+   * Preserves exact C++ operator precedence, associativity, unary ops, and char arithmetic.
+   */
+  private tryCompileOverloadedBinary(toks: Token[]): string | null {
+    // Only engage if at least one top-level binary token in `toks` is in `this.overloadedOps`
+    let hasOverloadedAtTop = false;
+    let depth = 0;
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].value;
+      if (v === '(' || v === '[' || v === '{') depth++;
+      else if (v === ')' || v === ']' || v === '}') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && this.overloadedOps.has(v)) {
+        if ((v === '+' || v === '-' || v === '*') && this.isUnaryContext(toks, i)) continue;
+        if ((v === '<' || v === '>') && this.isTemplateAngleContext(toks, i)) continue;
+        if (toks[i - 1]?.type === 'char' || toks[i + 1]?.type === 'char') continue;
+        hasOverloadedAtTop = true;
+        break;
+      }
+    }
+    if (!hasOverloadedAtTop) return null;
+
+    // Helper: find top-level operator from a set (left-to-right or right-to-left)
+    const findOp = (ops: Set<string>, rightToLeft: boolean, checkBinary = false): number => {
+      let d = 0;
+      let found = -1;
+      for (let i = 0; i < toks.length; i++) {
+        const v = toks[i].value;
+        if (v === '(' || v === '[' || v === '{') d++;
+        else if (v === ')' || v === ']' || v === '}') d = Math.max(0, d - 1);
+        else if (d === 0 && ops.has(v)) {
+          if (checkBinary && (v === '+' || v === '-' || v === '*') && this.isUnaryContext(toks, i)) continue;
+          if ((v === '<' || v === '>') && this.isTemplateAngleContext(toks, i)) continue;
+          if (checkBinary && (toks[i - 1]?.type === 'char' || toks[i + 1]?.type === 'char')) continue;
+          found = i;
+          if (!rightToLeft) return found;
+        }
+      }
+      return found;
+    };
+
+    // Tier 0: Comma operator (e.g. `i = 0, j = n - 1`)
+    const commaIdx = findOp(new Set([',']), false);
+    if (commaIdx !== -1) {
+      const parts = this.splitTopLevelCommas(toks);
+      return parts.map((p) => this.compileExprTokens(p)).join(', ');
+    }
+
+    // Tier 1: Assignment operators (right-associative, split on leftmost)
+    const assignIdx = findOp(new Set(['=', '+=', '-=', '*=', '/=', '%=']), false);
+    if (assignIdx > 0) {
+      const op = toks[assignIdx].value;
+      const lhsToks = toks.slice(0, assignIdx);
+      const rhsToks = toks.slice(assignIdx + 1);
+      // Let refVars handle their own assignment in renderExprStream
+      if (lhsToks.length === 1 && this.refVars.has(lhsToks[0].value)) return null;
+      const lhs = this.compileExprTokens(lhsToks);
+      const rhs = this.compileExprTokens(rhsToks);
+      return `${lhs} ${op} ${rhs}`;
+    }
+
+    // Tier 2: Ternary `cond ? a : b`
+    const qIdx = findOp(new Set(['?']), false);
+    if (qIdx !== -1) {
+      let d = 0;
+      let qDepth = 0;
+      let colonIdx = -1;
+      for (let i = qIdx + 1; i < toks.length; i++) {
+        const v = toks[i].value;
+        if (v === '(' || v === '[' || v === '{') d++;
+        else if (v === ')' || v === ']' || v === '}') d = Math.max(0, d - 1);
+        else if (d === 0) {
+          if (v === '?') qDepth++;
+          else if (v === ':') {
+            if (qDepth === 0) { colonIdx = i; break; }
+            qDepth--;
+          }
+        }
+      }
+      if (colonIdx !== -1) {
+        const c = this.compileExprTokens(toks.slice(0, qIdx));
+        const t = this.compileExprTokens(toks.slice(qIdx + 1, colonIdx));
+        const f = this.compileExprTokens(toks.slice(colonIdx + 1));
+        return `(${c} ? ${t} : ${f})`;
+      }
+    }
+
+    // Tier 3..7: Standard left-associative binary tiers from lowest to highest precedence
+    const tiers: Array<{ ops: Set<string>; checkBinary?: boolean }> = [
+      { ops: new Set(['||']) },
+      { ops: new Set(['&&']) },
+      { ops: new Set(['==', '!=']), checkBinary: true },
+      { ops: new Set(['<', '>', '<=', '>=']), checkBinary: true },
+      { ops: new Set(['+', '-']), checkBinary: true },
+      { ops: new Set(['*', '/', '%']), checkBinary: true }
+    ];
+
+    for (const tier of tiers) {
+      const idx = findOp(tier.ops, true, tier.checkBinary);
+      if (idx > 0 && idx < toks.length - 1) {
+        const op = toks[idx].value;
+        const lhsToks = toks.slice(0, idx);
+        const rhsToks = toks.slice(idx + 1);
+        const lhs = this.compileExprTokens(lhsToks);
+        const rhs = this.compileExprTokens(rhsToks);
+        if (this.overloadedOps.has(op)) {
+          if (op === '/') {
+            const isFloat = this.exprLooksFloat(lhsToks) || this.exprLooksFloat(rhsToks);
+            return `__opDiv(${lhs}, ${rhs}, ${!isFloat})`;
+          }
+          const helper = OP_HELPER_MAP[op];
+          if (helper) return `${helper}(${lhs}, ${rhs})`;
+        }
+        if (op === '/') {
+          const isFloat = this.exprLooksFloat(lhsToks) || this.exprLooksFloat(rhsToks);
+          return isFloat ? `(${lhs} / ${rhs})` : `__cdiv(${lhs}, ${rhs}, true)`;
+        }
+        return `(${lhs} ${op} ${rhs})`;
+      }
+    }
+
+    return null;
+  }
+
+  private isTemplateAngleContext(toks: Token[], idx: number): boolean {
+    const prev = toks[idx - 1]?.value || '';
+    if (
+      STL_CONTAINERS.has(prev) ||
+      prev === 'static_cast' ||
+      prev === 'dynamic_cast' ||
+      prev === 'const_cast' ||
+      prev === 'reinterpret_cast'
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private findTopLevelOp(toks: Token[], op: string): number {
@@ -2045,10 +2608,29 @@ export class CTranspiler {
       const t = toks[i];
       const next = toks[i + 1];
 
-      // 1. Arrow operator `->` => `.`
+      // 1. Arrow operator `->` => `.` (glue property access when not followed by `(`)
       if (t.value === '->') {
-        out.push('.');
-        i++;
+        if (next?.type === 'ident' && toks[i + 2]?.value !== '(') {
+          const prevPiece = out.pop() || '';
+          out.push(`${prevPiece}.${next.value}`);
+          i += 2;
+        } else {
+          out.push('.');
+          i++;
+        }
+        continue;
+      }
+
+      // 1b. Scope resolution `ClassName::member` => `ClassName.member`
+      if (t.value === '::') {
+        if (next?.type === 'ident' && toks[i + 2]?.value !== '(') {
+          const prevPiece = out.pop() || '';
+          out.push(`${prevPiece}.${next.value}`);
+          i += 2;
+        } else {
+          out.push('.');
+          i++;
+        }
         continue;
       }
 
@@ -2226,11 +2808,13 @@ export class CTranspiler {
         }
       }
 
-      // 10. Function call with known `ref` parameters or `initgraph(&gd, ...)`
+      // 10. Function call, method call, or temporary class/struct construction `Account(...)`
       if (t.type === 'ident' && next?.value === '(' && !CONTROL_KEYWORDS.has(t.value)) {
         const closeP = this.findMatchingInSlice(toks, i + 1, '(', ')');
         const argGroups = this.splitTopLevelCommas(toks.slice(i + 2, closeP));
-        const sig = this.functions.get(t.value);
+        const isMemberCall = out.length >= 1 && out[out.length - 1] === '.';
+        const isStructCtor = !isMemberCall && this.structs.has(t.value);
+        const sig = !isMemberCall ? this.functions.get(t.value) : undefined;
         const compiledArgs = argGroups.map((arg, idx) => {
           const pInfo = sig?.params[idx];
           if (pInfo?.mode === 'ref') {
@@ -2239,12 +2823,25 @@ export class CTranspiler {
           }
           // Handle `&var` passed to pointer param or initgraph
           if (arg[0]?.value === '&' && arg.length >= 2) {
-            const target = this.compileExprTokens(arg.slice(1));
+            const innerArg = arg.slice(1);
+            if (innerArg.length === 1 && innerArg[0].type === 'ident' && this.structInstanceVars.has(innerArg[0].value)) {
+              return innerArg[0].value;
+            }
+            const target = this.compileExprTokens(innerArg);
             return `__ref(() => (${target}), __v => (${target} = __v))`;
           }
           return this.compileExprTokens(arg);
         });
-        out.push(`${t.value}(${compiledArgs.join(', ')})`);
+        const callJs = isStructCtor
+          ? `new ${t.value}(${compiledArgs.join(', ')})`
+          : `${t.value}(${compiledArgs.join(', ')})`;
+        if (isMemberCall && out.length >= 2) {
+          out.pop(); // remove '.'
+          const recv = out.pop()!;
+          out.push(`${recv}.${callJs}`);
+        } else {
+          out.push(callJs);
+        }
         i = closeP + 1;
         continue;
       }
@@ -2252,8 +2849,13 @@ export class CTranspiler {
       // 11. Unary address-of `&x` (when not bitwise AND)
       if (t.value === '&' && this.isUnaryContext(toks, i)) {
         const { operandToks, endIdx } = this.extractUnaryOperand(toks, i + 1);
-        const target = this.compileExprTokens(operandToks);
-        out.push(`__ref(() => (${target}), __v => (${target} = __v))`);
+        // Struct/Class objects in JS are already heap references: `&sav` -> `sav`
+        if (operandToks.length === 1 && operandToks[0].type === 'ident' && this.structInstanceVars.has(operandToks[0].value)) {
+          out.push(operandToks[0].value);
+        } else {
+          const target = this.compileExprTokens(operandToks);
+          out.push(`__ref(() => (${target}), __v => (${target} = __v))`);
+        }
         i = endIdx;
         continue;
       }
@@ -2361,11 +2963,16 @@ export class CTranspiler {
         continue;
       }
 
-      // 17. Dot property access `.field` — glue to previous operand so division / unary captures full `a.b`
+      // 17. Dot property access `.field` — glue to previous operand when not a method call so `/` and step 10 work seamlessly
       if (t.value === '.' && next?.type === 'ident') {
-        const prevPiece = out.pop() || '';
-        out.push(`${prevPiece}.${next.value}`);
-        i += 2;
+        if (toks[i + 2]?.value !== '(') {
+          const prevPiece = out.pop() || '';
+          out.push(`${prevPiece}.${next.value}`);
+          i += 2;
+        } else {
+          out.push('.');
+          i++;
+        }
         continue;
       }
 

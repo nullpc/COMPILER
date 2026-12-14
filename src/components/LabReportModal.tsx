@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Printer,
@@ -12,19 +12,24 @@ import {
   ChevronDown,
   ChevronUp,
   Shapes,
-  CheckCircle2
+  CheckCircle2,
+  ImagePlus,
+  Trash2
 } from 'lucide-react';
 import { GraphicsCommand } from '../types/compiler';
 import { renderBgiToDataUrl } from '../engine/bgiRenderer';
 import {
   CollegeTemplate,
   LabReportExportConfig,
+  LoadedHeaderImage,
   PdfCodeFontSize,
   PdfCodeStyle,
   PdfOutputTheme,
   buildReportFileName,
   buildStandaloneHtmlReport,
-  generateNativeLabReportPdf
+  generateNativeLabReportPdf,
+  getDypcetHeaderUrl,
+  loadImageAsDataUrl
 } from '../services/pdfExportService';
 
 interface LabReportModalProps {
@@ -139,6 +144,62 @@ export function LabReportModal({
   const [conclusionText, setConclusionText] = useState('');
   const [includeSignatureBlock, setIncludeSignatureBlock] = useState(false);
 
+  // Official DYPCET letterhead + optional custom uploaded college letterhead
+  const dypcetHeaderUrl = useMemo(() => getDypcetHeaderUrl(), []);
+  const [dypcetHeaderData, setDypcetHeaderData] = useState<LoadedHeaderImage | null>(null);
+  const [customHeaderData, setCustomHeaderData] = useState<LoadedHeaderImage | null>(() => {
+    try {
+      const saved = localStorage.getItem('turboc_custom_header_img');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed.dataUrl === 'string' && typeof parsed.aspect === 'number') {
+          return parsed as LoadedHeaderImage;
+        }
+      }
+    } catch {}
+    return null;
+  });
+  const headerFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadImageAsDataUrl(dypcetHeaderUrl).then((res) => {
+      if (active && res) setDypcetHeaderData(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, dypcetHeaderUrl]);
+
+  const handleUploadCustomHeader = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawUrl) return;
+      loadImageAsDataUrl(rawUrl).then((loaded) => {
+        if (!loaded) return;
+        setCustomHeaderData(loaded);
+        try {
+          if (loaded.dataUrl.length < 1_800_000) {
+            localStorage.setItem('turboc_custom_header_img', JSON.stringify(loaded));
+          }
+        } catch {}
+      });
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleClearCustomHeader = () => {
+    setCustomHeaderData(null);
+    try {
+      localStorage.removeItem('turboc_custom_header_img');
+    } catch {}
+  };
+
   const graphicsPreviewUrl = useMemo(() => {
     if (!isOpen || !graphicsCommands || graphicsCommands.length === 0) return null;
     return renderBgiToDataUrl(graphicsCommands);
@@ -184,31 +245,44 @@ export function LabReportModal({
       ? outputLogs.join('\n')
       : 'CForge Runtime Engine\nProcess completed with Exit Code: 0 (Normal Termination)';
 
-  const buildConfig = (): LabReportExportConfig => ({
-    template,
-    otherCollegeName,
-    studentName,
-    rollNo,
-    department,
-    yearClass,
-    academicYear,
-    filename,
-    code,
-    outputText,
-    graphicsCommands,
-    includeOutput,
-    includeGraphics: includeGraphics && Boolean(graphicsPreviewUrl),
-    includeAcademicSections,
-    practicalNo,
-    subjectName,
-    dateStr,
-    aimText,
-    conclusionText,
-    includeSignatureBlock,
-    codeFontSize,
-    codeStyle,
-    outputTheme
-  });
+  const buildConfig = (resolvedHeader?: LoadedHeaderImage | null): LabReportExportConfig => {
+    const activeHeader =
+      resolvedHeader !== undefined
+        ? resolvedHeader
+        : template === 'dypcet'
+        ? dypcetHeaderData
+        : template === 'other'
+        ? customHeaderData
+        : null;
+
+    return {
+      template,
+      otherCollegeName,
+      studentName,
+      rollNo,
+      department,
+      yearClass,
+      academicYear,
+      filename,
+      code,
+      outputText,
+      graphicsCommands,
+      includeOutput,
+      includeGraphics: includeGraphics && Boolean(graphicsPreviewUrl),
+      includeAcademicSections,
+      practicalNo,
+      subjectName,
+      dateStr,
+      aimText,
+      conclusionText,
+      includeSignatureBlock,
+      codeFontSize,
+      codeStyle,
+      outputTheme,
+      headerImageDataUrl: activeHeader?.dataUrl ?? null,
+      headerImageAspect: activeHeader?.aspect
+    };
+  };
 
   const flashFeedback = (msg: string) => {
     setExportFeedback(msg);
@@ -219,10 +293,17 @@ export function LabReportModal({
   const handleDownloadPdf = async () => {
     setIsGeneratingPdf(true);
     try {
-      // Allow spinner frame to paint for very large files
-      await new Promise((r) => setTimeout(r, 40));
+      // Allow spinner frame to paint and guarantee official DYPCET banner is loaded
+      let activeHeader: LoadedHeaderImage | null = null;
+      if (template === 'dypcet') {
+        activeHeader = dypcetHeaderData || (await loadImageAsDataUrl(dypcetHeaderUrl));
+        if (activeHeader && !dypcetHeaderData) setDypcetHeaderData(activeHeader);
+      } else if (template === 'other') {
+        activeHeader = customHeaderData;
+      }
+      await new Promise((r) => setTimeout(r, 30));
 
-      const config = buildConfig();
+      const config = buildConfig(activeHeader);
       const doc = generateNativeLabReportPdf(config);
       const totalPages = doc.getNumberOfPages();
       const finalFileName = buildReportFileName(config, 'pdf');
@@ -268,8 +349,15 @@ export function LabReportModal({
   };
 
   // Download self-contained styled HTML report
-  const handleDownloadHtml = () => {
-    const config = buildConfig();
+  const handleDownloadHtml = async () => {
+    let activeHeader: LoadedHeaderImage | null = null;
+    if (template === 'dypcet') {
+      activeHeader = dypcetHeaderData || (await loadImageAsDataUrl(dypcetHeaderUrl));
+      if (activeHeader && !dypcetHeaderData) setDypcetHeaderData(activeHeader);
+    } else if (template === 'other') {
+      activeHeader = customHeaderData;
+    }
+    const config = buildConfig(activeHeader);
     const htmlContent = buildStandaloneHtmlReport(config);
     const finalFileName = buildReportFileName(config, 'html');
     const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
@@ -422,12 +510,42 @@ export function LabReportModal({
             </div>
           </div>
 
-          {/* Outside DYPCET College Field */}
+          {/* Outside DYPCET College Field + Optional Letterhead Upload */}
           {template === 'other' && (
-            <div className="p-2.5 bg-neutral-900/80 border border-neutral-800 rounded-xl space-y-1">
-              <label className="text-[11px] text-neutral-300 font-semibold">
-                College / Institute Name (printed with &ldquo;Approved by AICTE&rdquo;)
-              </label>
+            <div className="p-2.5 bg-neutral-900/80 border border-neutral-800 rounded-xl space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] text-neutral-300 font-semibold">
+                  College / Institute Name (or upload your college letterhead image)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={headerFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleUploadCustomHeader}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => headerFileInputRef.current?.click()}
+                    className="px-2.5 py-1 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <ImagePlus size={12} />
+                    <span>{customHeaderData ? 'Change Header Image' : 'Upload Header Image'}</span>
+                  </button>
+                  {customHeaderData && (
+                    <button
+                      type="button"
+                      onClick={handleClearCustomHeader}
+                      className="px-2 py-1 bg-red-950/40 hover:bg-red-900/50 border border-red-800/60 text-red-300 rounded-lg text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                      title="Remove uploaded letterhead image"
+                    >
+                      <Trash2 size={12} />
+                      <span>Remove</span>
+                    </button>
+                  )}
+                </div>
+              </div>
               <input
                 type="text"
                 value={otherCollegeName}
@@ -730,48 +848,77 @@ export function LabReportModal({
             style={{ backgroundColor: '#ffffff', color: '#000000' }}
             className="bg-white text-black w-full max-w-[210mm] p-6 sm:p-10 shadow-[0_10px_35px_rgba(0,0,0,0.6)] border border-neutral-300 print-sheet font-sans text-xs leading-normal rounded-xs mb-4"
           >
-            {/* Header 1: DYPCET */}
+            {/* Header 1: Official DYPCET Letterhead (Ultra-Crisp Vector Typography + Official Shield) */}
             {template === 'dypcet' ? (
-              <div className="border-b-2 border-black pb-3 space-y-2 select-none">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="text-right text-[10px] font-bold leading-tight border-r-2 border-black pr-3 shrink-0">
+              <div className="border-b-[2.5px] border-[#0B2C5F] pb-2.5 select-none">
+                <div className="flex items-center justify-end gap-3 sm:gap-3.5">
+                  <div className="text-right text-[10px] sm:text-[11px] font-bold leading-snug text-neutral-900 shrink-0">
                     <div>Accredited by NAAC</div>
                     <div>NBA Accredited Programs</div>
                   </div>
-
-                  <div className="flex items-center gap-3.5 flex-1 justify-center sm:justify-start pl-2">
-                    <div className="w-12 h-12 shrink-0 flex items-center justify-center border-2 border-black rounded-lg font-black text-sm">
-                      DYP
+                  <div className="w-px h-9 bg-slate-400 shrink-0" />
+                  <img
+                    src={dypcetHeaderData?.dataUrl || dypcetHeaderUrl}
+                    alt="DYP Shield Emblem"
+                    className="w-14 sm:w-16 h-auto block shrink-0"
+                  />
+                  <div className="text-left text-[#0B2C5F] leading-tight">
+                    <div className="text-xl sm:text-2xl font-black tracking-[0.14em] leading-none">
+                      D Y PATIL
                     </div>
-                    <div className="space-y-0.5 text-left">
-                      <div className="text-xl sm:text-2xl font-black tracking-wider text-black font-sans leading-none">
-                        D Y PATIL
-                      </div>
-                      <div className="text-xs sm:text-sm font-semibold tracking-wide text-neutral-800">
-                        <span className="font-sans font-bold">COLLEGE </span>
-                        <span className="font-serif italic font-normal">Of </span>
-                        <span className="font-sans font-bold">ENGINEERING &amp; TECHNOLOGY</span>
-                      </div>
-                      <div className="text-[10px] font-bold tracking-tight text-neutral-700">
-                        (AN EMPOWERED AUTONOMOUS INSTITUTE) · KASABA BAWADA, KOLHAPUR
-                      </div>
+                    <div className="font-serif text-xs sm:text-sm tracking-wide mt-0.5 leading-tight">
+                      <span>COLLEGE </span>
+                      <span className="italic font-bold">Of</span>
+                    </div>
+                    <div className="font-serif text-xs sm:text-sm tracking-wide leading-tight">
+                      ENGINEERING &amp; TECHNOLOGY
+                    </div>
+                    <div className="text-[8.5px] sm:text-[9.5px] font-semibold tracking-wide border-b border-[#0B2C5F] pb-0.5 mt-0.5">
+                      (AN EMPOWERED AUTONOMOUS INSTITUTE)
+                    </div>
+                    <div className="text-[7.5px] sm:text-[8.5px] font-semibold tracking-[0.12em] mt-0.5">
+                      KASABA BAWADA, KOLHAPUR
                     </div>
                   </div>
                 </div>
 
-                <div className="text-[9px] text-center text-neutral-800 pt-1">
-                  Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University Kolhapur.
+                <div className="mt-2.5 text-right text-[9.5px] sm:text-[10px] text-neutral-800 space-y-0.5 leading-snug">
+                  <div>
+                    Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University, Kolhapur.
+                  </div>
+                  <div>
+                    <span>Address: </span>
+                    <strong className="font-bold text-black">Kasaba Bawada, Kolhapur-416006</strong>
+                    <span className="mx-1.5 text-neutral-500">|</span>
+                    <span>Phone: </span>
+                    <strong className="font-bold text-black">0231-2601431/33</strong>
+                  </div>
+                  <div>
+                    <span>Email: info.dypcet@dypgroup.edu.in</span>
+                    <span className="mx-1.5 text-neutral-500">|</span>
+                    <span>Website: coek.dypgroup.edu.in</span>
+                  </div>
                 </div>
               </div>
             ) : template === 'other' ? (
-              <div className="border-b-2 border-black pb-3 space-y-1 text-center select-none">
-                <div className="text-xl sm:text-2xl font-black uppercase tracking-wider text-black">
-                  {otherCollegeName || 'COLLEGE OF ENGINEERING'}
+              customHeaderData ? (
+                <div className="border-b-2 border-black pb-2 select-none">
+                  <img
+                    src={customHeaderData.dataUrl}
+                    alt={otherCollegeName || 'College Header'}
+                    className="w-full max-h-44 object-contain mx-auto block"
+                  />
                 </div>
-                <div className="text-xs font-bold text-neutral-800 tracking-wide uppercase">
-                  Approved by AICTE
+              ) : (
+                <div className="border-b-2 border-black pb-3 space-y-1 text-center select-none">
+                  <div className="text-xl sm:text-2xl font-black uppercase tracking-wider text-black">
+                    {otherCollegeName || 'COLLEGE OF ENGINEERING'}
+                  </div>
+                  <div className="text-xs font-bold text-neutral-800 tracking-wide uppercase">
+                    Approved by AICTE
+                  </div>
                 </div>
-              </div>
+              )
             ) : (
               <div className="border-b-2 border-black pb-2 text-center select-none">
                 <div className="text-base sm:text-lg font-black uppercase tracking-widest text-black">

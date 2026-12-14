@@ -47,6 +47,68 @@ export interface LabReportExportConfig {
   codeFontSize: PdfCodeFontSize;
   codeStyle: PdfCodeStyle;
   outputTheme: PdfOutputTheme;
+  // Optional letterhead header image (official DYPCET banner or custom uploaded college letterhead)
+  headerImageDataUrl?: string | null;
+  headerImageAspect?: number;
+}
+
+export interface LoadedHeaderImage {
+  dataUrl: string;
+  aspect: number;
+}
+
+const headerImageCache = new Map<string, LoadedHeaderImage>();
+
+/**
+ * Returns the deployment-safe URL for the built-in ultra-crisp official DYP shield emblem PNG.
+ */
+export function getDypcetHeaderUrl(): string {
+  const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
+  return `${base.endsWith('/') ? base : `${base}/`}assets/dyp-shield.png`;
+}
+
+/**
+ * Loads an image URL (or object URL) into a PNG data URL + natural aspect ratio for jsPDF & HTML export.
+ */
+export function loadImageAsDataUrl(url: string): Promise<LoadedHeaderImage | null> {
+  const cached = headerImageCache.get(url);
+  if (cached) return Promise.resolve(cached);
+
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 1800;
+        const h = img.naturalHeight || 449;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const result: LoadedHeaderImage = {
+          dataUrl: canvas.toDataURL('image/png'),
+          aspect: w / h
+        };
+        headerImageCache.set(url, result);
+        resolve(result);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }
 
 /**
@@ -206,79 +268,184 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   };
 
   // =========================================================================
-  // 1. COLLEGE / DOCUMENT HEADER (Page 1)
+  // 1. COLLEGE / DOCUMENT HEADER (Page 1) — Infinite-Sharpness Vector Typography
   // =========================================================================
+  let usedOfficialBannerWithRule = false;
+
   if (config.template === 'dypcet') {
-    const headerStartY = y;
+    const headerStartY = y - 1;
+    const rightEdge = PAGE_W - MARGIN_X; // 198 mm
+    const DYP_NAVY: [number, number, number] = [11, 44, 95]; // #0B2C5F
 
-    // Left NAAC / NBA Accreditation Box
+    // Helper for crisp right-aligned mixed normal/bold text lines
+    const drawRightSegments = (
+      segments: Array<{ text: string; bold?: boolean }>,
+      yPos: number,
+      sizePt: number,
+      color: [number, number, number]
+    ) => {
+      doc.setFontSize(sizePt);
+      doc.setTextColor(color[0], color[1], color[2]);
+      let totalW = 0;
+      const widths = segments.map((seg) => {
+        doc.setFont('helvetica', seg.bold ? 'bold' : 'normal');
+        const w = doc.getTextWidth(seg.text);
+        totalW += w;
+        return w;
+      });
+      let cx = rightEdge - totalW;
+      segments.forEach((seg, idx) => {
+        doc.setFont('helvetica', seg.bold ? 'bold' : 'normal');
+        doc.text(seg.text, cx, yPos);
+        cx += widths[idx];
+      });
+    };
+
+    // 1a. Left Accreditation Block (right-aligned beside vertical divider, flush-aligned with official letterhead)
+    const dividerX = 112.0;
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.2);
-    doc.setTextColor(15, 23, 42);
-    doc.text('Accredited by NAAC', MARGIN_X + 32, headerStartY + 5.5, { align: 'right' });
-    doc.text('NBA Accredited Programs', MARGIN_X + 32, headerStartY + 9.2, { align: 'right' });
+    doc.setFontSize(8.2);
+    doc.setTextColor(23, 23, 23);
+    doc.text('Accredited by NAAC', dividerX - 3, headerStartY + 9.2, { align: 'right' });
+    doc.text('NBA Accredited Programs', dividerX - 3, headerStartY + 13.0, { align: 'right' });
 
-    // Vertical divider
-    doc.setDrawColor(15, 23, 42);
-    doc.setLineWidth(0.5);
-    doc.line(MARGIN_X + 34.5, headerStartY + 1.5, MARGIN_X + 34.5, headerStartY + 13.5);
+    // Thin crisp vertical separator
+    doc.setDrawColor(148, 163, 184);
+    doc.setLineWidth(0.3);
+    doc.line(dividerX, headerStartY + 6.4, dividerX, headerStartY + 14.8);
 
-    // Vector DYP Shield Emblem
-    const sx = MARGIN_X + 38.5;
-    const sy = headerStartY + 1;
-    doc.setDrawColor(15, 23, 42);
-    doc.setLineWidth(0.55);
-    doc.roundedRect(sx, sy, 12.5, 13, 2.5, 2.5, 'S');
-    doc.setLineWidth(0.2);
-    doc.roundedRect(sx + 1, sy + 1, 10.5, 11, 1.8, 1.8, 'S');
+    // 1b. Official High-DPI DYP Shield Emblem (or crisp vector fallback)
+    const shieldX = dividerX + 3.2;
+    const shieldY = headerStartY + 0.4;
+    const shieldH = 22.0;
+    const shieldAspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 508 / 610;
+    const shieldW = Math.min(20.0, shieldH * shieldAspect);
+
+    if (config.headerImageDataUrl) {
+      doc.addImage(config.headerImageDataUrl, 'PNG', shieldX, shieldY, shieldW, shieldH, undefined, 'FAST');
+    } else {
+      doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+      doc.setLineWidth(0.7);
+      doc.roundedRect(shieldX + 0.5, shieldY + 1, shieldW - 1, shieldH - 2, 3, 3, 'S');
+      doc.setLineWidth(0.25);
+      doc.roundedRect(shieldX + 1.8, shieldY + 2.3, shieldW - 3.6, shieldH - 4.6, 2, 2, 'S');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+      doc.text('DYP', shieldX + shieldW / 2, shieldY + shieldH / 2 + 1.2, { align: 'center' });
+    }
+
+    // 1c. Official College Title Lockup (100% Infinite Vector Typography)
+    const tx = shieldX + shieldW + 3.8;
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    doc.setTextColor(15, 23, 42);
-    doc.text('DYP', sx + 6.25, sy + 7.8, { align: 'center' });
+    doc.setFontSize(18.5);
+    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.text('D Y PATIL', tx, headerStartY + 6.2, { charSpace: 0.7 });
 
-    // College Title Lockup
-    const tx = sx + 15.5;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(15.5);
-    doc.setTextColor(0, 0, 0);
-    doc.text('D Y PATIL', tx, headerStartY + 5.5);
+    // "COLLEGE Of" (Serif + Italic Serif)
+    doc.setFont('times', 'normal');
+    doc.setFontSize(11.6);
+    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    const collegeWord = 'COLLEGE ';
+    doc.text(collegeWord, tx, headerStartY + 11.1);
+    const collegeW = doc.getTextWidth(collegeWord);
+    doc.setFont('times', 'bolditalic');
+    doc.setFontSize(11.8);
+    doc.text('Of', tx + collegeW, headerStartY + 11.1);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9.2);
-    doc.setTextColor(30, 41, 59);
-    doc.text('COLLEGE OF ENGINEERING & TECHNOLOGY', tx, headerStartY + 10);
+    // "ENGINEERING & TECHNOLOGY"
+    doc.setFont('times', 'normal');
+    doc.setFontSize(11.2);
+    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.text('ENGINEERING & TECHNOLOGY', tx, headerStartY + 15.5);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.2);
-    doc.setTextColor(71, 85, 105);
-    doc.text('(AN EMPOWERED AUTONOMOUS INSTITUTE)  *  KASABA BAWADA, KOLHAPUR', tx, headerStartY + 13.8);
-
-    y = headerStartY + 17.5;
+    // "(AN EMPOWERED AUTONOMOUS INSTITUTE)"
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.setTextColor(51, 65, 85);
+    doc.setFontSize(7.8);
+    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.text('(AN EMPOWERED AUTONOMOUS INSTITUTE)', tx, headerStartY + 19.0);
+
+    // Subtle navy underline below Autonomous subtitle
+    doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.setLineWidth(0.25);
+    doc.line(tx, headerStartY + 20.4, rightEdge, headerStartY + 20.4);
+
+    // "KASABA BAWADA, KOLHAPUR"
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.9);
+    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.text('KASABA BAWADA, KOLHAPUR', tx, headerStartY + 23.1, { charSpace: 0.25 });
+
+    // 1d. Official Affiliation, Address, Phone, Email & Website Lines (right-aligned)
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.4);
+    doc.setTextColor(30, 41, 59);
     doc.text(
-      'Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra & Affiliated to Shivaji University Kolhapur.',
-      PAGE_W / 2,
-      y,
-      { align: 'center' }
+      'Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra & Affiliated to Shivaji University, Kolhapur.',
+      rightEdge,
+      headerStartY + 28.0,
+      { align: 'right' }
     );
-    y += 2.5;
+
+    drawRightSegments(
+      [
+        { text: 'Address: ' },
+        { text: 'Kasaba Bawada, Kolhapur-416006', bold: true },
+        { text: '  |  Phone: ' },
+        { text: '0231-2601431/33', bold: true }
+      ],
+      headerStartY + 32.0,
+      7.9,
+      [23, 23, 23]
+    );
+
+    drawRightSegments(
+      [
+        { text: 'Email: ' },
+        { text: 'info.dypcet@dypgroup.edu.in', bold: false },
+        { text: '  |  Website: ' },
+        { text: 'coek.dypgroup.edu.in', bold: false }
+      ],
+      headerStartY + 35.8,
+      7.9,
+      [23, 23, 23]
+    );
+
+    // 1e. Full-Width Official Navy Horizontal Rule
+    doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+    doc.setLineWidth(0.75);
+    doc.line(MARGIN_X, headerStartY + 38.8, rightEdge, headerStartY + 38.8);
+
+    y = headerStartY + 42.2;
+    usedOfficialBannerWithRule = true;
   } else if (config.template === 'other') {
-    const collegeTitle = sanitizePdfText((config.otherCollegeName || 'COLLEGE OF ENGINEERING').toUpperCase());
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
-    doc.setTextColor(0, 0, 0);
-    const wrappedTitle = doc.splitTextToSize(collegeTitle, CONTENT_W - 8);
-    wrappedTitle.forEach((line: string) => {
-      doc.text(line, PAGE_W / 2, y + 4.5, { align: 'center' });
-      y += 5.8;
-    });
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    doc.setTextColor(51, 65, 85);
-    doc.text('APPROVED BY AICTE', PAGE_W / 2, y + 1.5, { align: 'center' });
-    y += 4;
+    if (config.headerImageDataUrl) {
+      const aspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 4;
+      let imgW = CONTENT_W;
+      let imgH = imgW / aspect;
+      if (imgH > 48) {
+        imgH = 48;
+        imgW = imgH * aspect;
+      }
+      const imgX = MARGIN_X + (CONTENT_W - imgW) / 2;
+      doc.addImage(config.headerImageDataUrl, 'PNG', imgX, y - 1.5, imgW, imgH, undefined, 'FAST');
+      y += imgH + 1.5;
+    } else {
+      const collegeTitle = sanitizePdfText((config.otherCollegeName || 'COLLEGE OF ENGINEERING').toUpperCase());
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(14);
+      doc.setTextColor(0, 0, 0);
+      const wrappedTitle = doc.splitTextToSize(collegeTitle, CONTENT_W - 8);
+      wrappedTitle.forEach((line: string) => {
+        doc.text(line, PAGE_W / 2, y + 4.5, { align: 'center' });
+        y += 5.8;
+      });
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(51, 65, 85);
+      doc.text('APPROVED BY AICTE', PAGE_W / 2, y + 1.5, { align: 'center' });
+      y += 4;
+    }
   } else {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(13);
@@ -292,13 +459,15 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     y += 3.5;
   }
 
-  // Crisp double-rule under header
-  doc.setDrawColor(15, 23, 42);
-  doc.setLineWidth(0.6);
-  doc.line(MARGIN_X, y, PAGE_W - MARGIN_X, y);
-  doc.setLineWidth(0.2);
-  doc.line(MARGIN_X, y + 1.1, PAGE_W - MARGIN_X, y + 1.1);
-  y += 4.5;
+  // Crisp double-rule under header (skipped for DYPCET which draws its own official navy rule)
+  if (!usedOfficialBannerWithRule) {
+    doc.setDrawColor(15, 23, 42);
+    doc.setLineWidth(0.6);
+    doc.line(MARGIN_X, y, PAGE_W - MARGIN_X, y);
+    doc.setLineWidth(0.2);
+    doc.line(MARGIN_X, y + 1.1, PAGE_W - MARGIN_X, y + 1.1);
+    y += 4.5;
+  }
 
   // =========================================================================
   // 2. STUDENT INFORMATION BOX
@@ -746,20 +915,35 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
       ? renderBgiToDataUrl(config.graphicsCommands)
       : null;
 
+  const dypShieldHtml = config.headerImageDataUrl
+    ? `<img src="${config.headerImageDataUrl}" alt="DYP Emblem" class="dyp-shield-img" />`
+    : `<div class="dyp-shield">DYP</div>`;
+
   const headerHtml =
     config.template === 'dypcet'
-      ? `<div class="header dyp-header">
-          <div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
-          <div class="dyp-shield">DYP</div>
-          <div class="dyp-title">
-            <div class="big">D Y PATIL</div>
-            <div class="mid">COLLEGE <em>Of</em> ENGINEERING &amp; TECHNOLOGY</div>
-            <div class="sub">(AN EMPOWERED AUTONOMOUS INSTITUTE) · KASABA BAWADA, KOLHAPUR</div>
+      ? `<div class="dyp-official">
+          <div class="dyp-top">
+            <div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
+            <div class="dyp-vbar"></div>
+            ${dypShieldHtml}
+            <div class="dyp-title">
+              <div class="dyp-name">D Y PATIL</div>
+              <div class="dyp-college">COLLEGE <span class="dyp-of">Of</span></div>
+              <div class="dyp-eng">ENGINEERING &amp; TECHNOLOGY</div>
+              <div class="dyp-auto">(AN EMPOWERED AUTONOMOUS INSTITUTE)</div>
+              <div class="dyp-loc">KASABA BAWADA, KOLHAPUR</div>
+            </div>
           </div>
-        </div>
-        <div class="affil">Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University Kolhapur.</div>`
+          <div class="dyp-meta">
+            <div>Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University, Kolhapur.</div>
+            <div>Address: <strong>Kasaba Bawada, Kolhapur-416006</strong> &nbsp;|&nbsp; Phone: <strong>0231-2601431/33</strong></div>
+            <div>Email: info.dypcet@dypgroup.edu.in &nbsp;|&nbsp; Website: coek.dypgroup.edu.in</div>
+          </div>
+        </div>`
       : config.template === 'other'
-      ? `<div class="header center">
+      ? config.headerImageDataUrl
+        ? `<div class="letterhead-wrap with-rule"><img src="${config.headerImageDataUrl}" alt="${esc(config.otherCollegeName || 'College Letterhead')}" class="letterhead-img" /></div>`
+        : `<div class="header center">
           <div class="big">${esc((config.otherCollegeName || 'COLLEGE OF ENGINEERING').toUpperCase())}</div>
           <div class="sub">APPROVED BY AICTE</div>
         </div>`
@@ -805,15 +989,27 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
     * { box-sizing: border-box; }
     body { margin: 0; padding: 24px; background: #e2e8f0; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; font-size: 12px; line-height: 1.45; }
     .sheet { max-width: 210mm; margin: 0 auto; background: #fff; padding: 14mm; box-shadow: 0 10px 30px rgba(0,0,0,0.18); }
+    .letterhead-wrap { margin-bottom: 10px; text-align: center; }
+    .letterhead-wrap.with-rule { border-bottom: 2px solid #0f172a; padding-bottom: 8px; }
+    .letterhead-img { display: block; width: 100%; max-height: 170px; object-fit: contain; margin: 0 auto; }
+    .dyp-official { border-bottom: 2.5px solid #0B2C5F; padding-bottom: 10px; margin-bottom: 12px; }
+    .dyp-top { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+    .dyp-accred { font-size: 11px; font-weight: 700; color: #171717; text-align: right; line-height: 1.35; white-space: nowrap; }
+    .dyp-vbar { width: 1px; height: 34px; background: #94a3b8; flex-shrink: 0; }
+    .dyp-shield-img { width: 66px; height: auto; display: block; flex-shrink: 0; }
+    .dyp-shield { width: 52px; height: 58px; border: 2px solid #0B2C5F; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 15px; color: #0B2C5F; flex-shrink: 0; }
+    .dyp-title { color: #0B2C5F; text-align: left; }
+    .dyp-name { font-size: 24px; font-weight: 900; letter-spacing: 1.6px; line-height: 1; }
+    .dyp-college { font-family: Georgia, "Times New Roman", serif; font-size: 14.5px; letter-spacing: 0.6px; line-height: 1.25; margin-top: 2px; }
+    .dyp-of { font-style: italic; font-weight: 700; font-size: 15px; }
+    .dyp-eng { font-family: Georgia, "Times New Roman", serif; font-size: 14.2px; letter-spacing: 0.4px; line-height: 1.2; }
+    .dyp-auto { font-size: 9.8px; font-weight: 600; letter-spacing: 0.35px; border-bottom: 1px solid #0B2C5F; padding-bottom: 3px; margin-top: 2px; }
+    .dyp-loc { font-size: 8.8px; font-weight: 600; letter-spacing: 0.9px; margin-top: 3px; }
+    .dyp-meta { text-align: right; margin-top: 9px; font-size: 10.2px; color: #1e293b; line-height: 1.48; }
     .header { border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 12px; }
     .header.center { text-align: center; }
-    .dyp-header { display: flex; align-items: center; gap: 12px; border-bottom: none; padding-bottom: 4px; margin-bottom: 4px; }
-    .dyp-accred { font-size: 9px; font-weight: 700; text-align: right; border-right: 2px solid #0f172a; padding-right: 10px; white-space: nowrap; }
-    .dyp-shield { width: 42px; height: 42px; border: 2px solid #0f172a; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 13px; flex-shrink: 0; }
     .big { font-size: 20px; font-weight: 900; letter-spacing: 0.5px; line-height: 1.1; }
-    .mid { font-size: 12px; font-weight: 700; color: #1e293b; margin-top: 2px; }
     .sub { font-size: 10px; font-weight: 700; color: #475569; margin-top: 2px; }
-    .affil { font-size: 9px; text-align: center; color: #334155; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 12px; }
     .meta-box { border: 1px solid #0f172a; background: #f8fafc; padding: 10px 12px; margin-bottom: 14px; font-size: 11px; }
     .meta-box.single { display: flex; justify-content: space-between; align-items: center; }
     .meta-box.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 12px; }

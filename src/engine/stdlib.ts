@@ -889,6 +889,67 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
       return val;
     },
 
+    // C++ Operator Overloading dispatchers
+    __add(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_add === 'function') return a.__op_add(b);
+      return a + b;
+    },
+    __sub(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_sub === 'function') return a.__op_sub(b);
+      return a - b;
+    },
+    __mul(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_mul === 'function') return a.__op_mul(b);
+      return a * b;
+    },
+    __opDiv(a: any, b: any, isInt: boolean) {
+      if (a && typeof a === 'object' && typeof a.__op_div === 'function') return a.__op_div(b);
+      return api.__cdiv(a, b, isInt);
+    },
+    __eq(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_eq === 'function') return a.__op_eq(b);
+      return a == b;
+    },
+    __ne(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_ne === 'function') return a.__op_ne(b);
+      if (a && typeof a === 'object' && typeof a.__op_eq === 'function') return !a.__op_eq(b);
+      return a != b;
+    },
+    __lt(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_lt === 'function') return a.__op_lt(b);
+      return a < b;
+    },
+    __gt(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_gt === 'function') return a.__op_gt(b);
+      return a > b;
+    },
+    __le(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_le === 'function') return a.__op_le(b);
+      return a <= b;
+    },
+    __ge(a: any, b: any) {
+      if (a && typeof a === 'object' && typeof a.__op_ge === 'function') return a.__op_ge(b);
+      return a >= b;
+    },
+
+    // C++ Multiple Inheritance mixin helper
+    __applyMixins(DerivedCtor: any, BaseCtors: any[]) {
+      for (const BaseCtor of BaseCtors) {
+        if (!BaseCtor || !BaseCtor.prototype) continue;
+        let proto = BaseCtor.prototype;
+        while (proto && proto !== Object.prototype) {
+          for (const name of Object.getOwnPropertyNames(proto)) {
+            if (name === 'constructor') continue;
+            if (!(name in DerivedCtor.prototype)) {
+              const desc = Object.getOwnPropertyDescriptor(proto, name);
+              if (desc) Object.defineProperty(DerivedCtor.prototype, name, desc);
+            }
+          }
+          proto = Object.getPrototypeOf(proto);
+        }
+      }
+    },
+
     __clone(val: any): any {
       if (val === null || val === undefined || typeof val !== 'object') return val;
       if (val.__isCCharArray) return createCCharArray(val.__capacity, val.__toString());
