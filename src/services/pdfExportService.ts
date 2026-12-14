@@ -60,11 +60,11 @@ export interface LoadedHeaderImage {
 const headerImageCache = new Map<string, LoadedHeaderImage>();
 
 /**
- * Returns the deployment-safe URL for the built-in ultra-crisp official DYP shield emblem PNG.
+ * Returns the deployment-safe URL for the built-in ultra-crisp official DYPCET logo lockup PNG.
  */
 export function getDypcetHeaderUrl(): string {
   const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
-  return `${base.endsWith('/') ? base : `${base}/`}assets/dyp-shield.png`;
+  return `${base.endsWith('/') ? base : `${base}/`}assets/dypcet-logo-lockup.png`;
 }
 
 /**
@@ -301,89 +301,52 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       });
     };
 
-    // 1a. Left Accreditation Block (right-aligned beside vertical divider, flush-aligned with official letterhead)
-    const dividerX = 112.0;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.2);
-    doc.setTextColor(23, 23, 23);
-    doc.text('Accredited by NAAC', dividerX - 3, headerStartY + 9.2, { align: 'right' });
-    doc.text('NBA Accredited Programs', dividerX - 3, headerStartY + 13.0, { align: 'right' });
-
-    // Thin crisp vertical separator
-    doc.setDrawColor(148, 163, 184);
-    doc.setLineWidth(0.3);
-    doc.line(dividerX, headerStartY + 6.4, dividerX, headerStartY + 14.8);
-
-    // 1b. Official High-DPI DYP Shield Emblem (or crisp vector fallback)
-    const shieldX = dividerX + 3.2;
-    const shieldY = headerStartY + 0.4;
-    const shieldH = 22.0;
-    const shieldAspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 508 / 610;
-    const shieldW = Math.min(20.0, shieldH * shieldAspect);
-
+    // 1a. Exact Official DYPCET Brand Logo Lockup (authentic font + DYP shield + NAAC/NBA, right-aligned)
+    let lockupBottomY = headerStartY + 25.5;
     if (config.headerImageDataUrl) {
-      doc.addImage(config.headerImageDataUrl, 'PNG', shieldX, shieldY, shieldW, shieldH, undefined, 'FAST');
+      const aspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 2011 / 398;
+      const logoW = 140; // mm (matches exact official DYPCET letterhead proportion on A4)
+      const logoH = logoW / aspect; // ~27.7 mm
+      const logoX = rightEdge - logoW;
+      doc.addImage(config.headerImageDataUrl, 'PNG', logoX, headerStartY, logoW, logoH, undefined, 'FAST');
+      lockupBottomY = headerStartY + logoH;
     } else {
-      doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-      doc.setLineWidth(0.7);
-      doc.roundedRect(shieldX + 0.5, shieldY + 1, shieldW - 1, shieldH - 2, 3, 3, 'S');
-      doc.setLineWidth(0.25);
-      doc.roundedRect(shieldX + 1.8, shieldY + 2.3, shieldW - 3.6, shieldH - 4.6, 2, 2, 'S');
+      // Clean vector fallback if ever invoked headless without DOM image
+      const dividerX = 112.0;
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10);
+      doc.setFontSize(8.2);
+      doc.setTextColor(23, 23, 23);
+      doc.text('Accredited by NAAC', dividerX - 3, headerStartY + 9.2, { align: 'right' });
+      doc.text('NBA Accredited Programs', dividerX - 3, headerStartY + 13.0, { align: 'right' });
+      doc.setDrawColor(148, 163, 184);
+      doc.setLineWidth(0.3);
+      doc.line(dividerX, headerStartY + 6.4, dividerX, headerStartY + 14.8);
+      const tx = dividerX + 24;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(18.5);
       doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-      doc.text('DYP', shieldX + shieldW / 2, shieldY + shieldH / 2 + 1.2, { align: 'center' });
+      doc.text('D Y PATIL', tx, headerStartY + 6.2, { charSpace: 0.7 });
+      doc.setFont('times', 'normal');
+      doc.setFontSize(11.6);
+      doc.text('COLLEGE Of', tx, headerStartY + 11.1);
+      doc.setFontSize(11.2);
+      doc.text('ENGINEERING & TECHNOLOGY', tx, headerStartY + 15.5);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.8);
+      doc.text('(AN EMPOWERED AUTONOMOUS INSTITUTE)', tx, headerStartY + 19.0);
+      doc.setFontSize(6.9);
+      doc.text('KASABA BAWADA, KOLHAPUR', tx, headerStartY + 23.1);
+      lockupBottomY = headerStartY + 24.5;
     }
 
-    // 1c. Official College Title Lockup (100% Infinite Vector Typography)
-    const tx = shieldX + shieldW + 3.8;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(18.5);
-    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.text('D Y PATIL', tx, headerStartY + 6.2, { charSpace: 0.7 });
-
-    // "COLLEGE Of" (Serif + Italic Serif)
-    doc.setFont('times', 'normal');
-    doc.setFontSize(11.6);
-    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    const collegeWord = 'COLLEGE ';
-    doc.text(collegeWord, tx, headerStartY + 11.1);
-    const collegeW = doc.getTextWidth(collegeWord);
-    doc.setFont('times', 'bolditalic');
-    doc.setFontSize(11.8);
-    doc.text('Of', tx + collegeW, headerStartY + 11.1);
-
-    // "ENGINEERING & TECHNOLOGY"
-    doc.setFont('times', 'normal');
-    doc.setFontSize(11.2);
-    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.text('ENGINEERING & TECHNOLOGY', tx, headerStartY + 15.5);
-
-    // "(AN EMPOWERED AUTONOMOUS INSTITUTE)"
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.8);
-    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.text('(AN EMPOWERED AUTONOMOUS INSTITUTE)', tx, headerStartY + 19.0);
-
-    // Subtle navy underline below Autonomous subtitle
-    doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.setLineWidth(0.25);
-    doc.line(tx, headerStartY + 20.4, rightEdge, headerStartY + 20.4);
-
-    // "KASABA BAWADA, KOLHAPUR"
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.9);
-    doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.text('KASABA BAWADA, KOLHAPUR', tx, headerStartY + 23.1, { charSpace: 0.25 });
-
-    // 1d. Official Affiliation, Address, Phone, Email & Website Lines (right-aligned)
+    // 1b. Official Affiliation, Address, Phone, Email & Website Lines (100% Crisp Vector Text, right-aligned)
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.4);
     doc.setTextColor(30, 41, 59);
     doc.text(
       'Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra & Affiliated to Shivaji University, Kolhapur.',
       rightEdge,
-      headerStartY + 28.0,
+      lockupBottomY + 3.6,
       { align: 'right' }
     );
 
@@ -394,7 +357,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         { text: '  |  Phone: ' },
         { text: '0231-2601431/33', bold: true }
       ],
-      headerStartY + 32.0,
+      lockupBottomY + 7.6,
       7.9,
       [23, 23, 23]
     );
@@ -406,17 +369,17 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         { text: '  |  Website: ' },
         { text: 'coek.dypgroup.edu.in', bold: false }
       ],
-      headerStartY + 35.8,
+      lockupBottomY + 11.4,
       7.9,
       [23, 23, 23]
     );
 
-    // 1e. Full-Width Official Navy Horizontal Rule
+    // 1c. Full-Width Official Navy Horizontal Rule
     doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
     doc.setLineWidth(0.75);
-    doc.line(MARGIN_X, headerStartY + 38.8, rightEdge, headerStartY + 38.8);
+    doc.line(MARGIN_X, lockupBottomY + 14.4, rightEdge, lockupBottomY + 14.4);
 
-    y = headerStartY + 42.2;
+    y = lockupBottomY + 17.8;
     usedOfficialBannerWithRule = true;
   } else if (config.template === 'other') {
     if (config.headerImageDataUrl) {
@@ -431,7 +394,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       doc.addImage(config.headerImageDataUrl, 'PNG', imgX, y - 1.5, imgW, imgH, undefined, 'FAST');
       y += imgH + 1.5;
     } else {
-      const collegeTitle = sanitizePdfText((config.otherCollegeName || 'COLLEGE OF ENGINEERING').toUpperCase());
+      const collegeTitle = sanitizePdfText((config.otherCollegeName || 'COLLEGE NAME').toUpperCase());
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(14);
       doc.setTextColor(0, 0, 0);
@@ -440,11 +403,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         doc.text(line, PAGE_W / 2, y + 4.5, { align: 'center' });
         y += 5.8;
       });
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(51, 65, 85);
-      doc.text('APPROVED BY AICTE', PAGE_W / 2, y + 1.5, { align: 'center' });
-      y += 4;
+      y += 2;
     }
   } else {
     doc.setFont('helvetica', 'bold');
@@ -868,7 +827,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     config.template === 'dypcet'
       ? 'D. Y. Patil College of Engineering & Technology, Kolhapur'
       : config.template === 'other'
-      ? `${config.otherCollegeName || 'College'} (Approved by AICTE)`
+      ? config.otherCollegeName || 'College Name'
       : 'CForge Code Submission'
   );
 
@@ -915,24 +874,24 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
       ? renderBgiToDataUrl(config.graphicsCommands)
       : null;
 
-  const dypShieldHtml = config.headerImageDataUrl
-    ? `<img src="${config.headerImageDataUrl}" alt="DYP Emblem" class="dyp-shield-img" />`
-    : `<div class="dyp-shield">DYP</div>`;
-
   const headerHtml =
     config.template === 'dypcet'
       ? `<div class="dyp-official">
           <div class="dyp-top">
-            <div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
-            <div class="dyp-vbar"></div>
-            ${dypShieldHtml}
-            <div class="dyp-title">
-              <div class="dyp-name">D Y PATIL</div>
-              <div class="dyp-college">COLLEGE <span class="dyp-of">Of</span></div>
-              <div class="dyp-eng">ENGINEERING &amp; TECHNOLOGY</div>
-              <div class="dyp-auto">(AN EMPOWERED AUTONOMOUS INSTITUTE)</div>
-              <div class="dyp-loc">KASABA BAWADA, KOLHAPUR</div>
-            </div>
+            ${
+              config.headerImageDataUrl
+                ? `<img src="${config.headerImageDataUrl}" alt="D Y Patil College of Engineering &amp; Technology, Kasaba Bawada, Kolhapur" class="dyp-lockup-img" />`
+                : `<div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
+                   <div class="dyp-vbar"></div>
+                   <div class="dyp-shield">DYP</div>
+                   <div class="dyp-title">
+                     <div class="dyp-name">D Y PATIL</div>
+                     <div class="dyp-college">COLLEGE <span class="dyp-of">Of</span></div>
+                     <div class="dyp-eng">ENGINEERING &amp; TECHNOLOGY</div>
+                     <div class="dyp-auto">(AN EMPOWERED AUTONOMOUS INSTITUTE)</div>
+                     <div class="dyp-loc">KASABA BAWADA, KOLHAPUR</div>
+                   </div>`
+            }
           </div>
           <div class="dyp-meta">
             <div>Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University, Kolhapur.</div>
@@ -944,8 +903,7 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
       ? config.headerImageDataUrl
         ? `<div class="letterhead-wrap with-rule"><img src="${config.headerImageDataUrl}" alt="${esc(config.otherCollegeName || 'College Letterhead')}" class="letterhead-img" /></div>`
         : `<div class="header center">
-          <div class="big">${esc((config.otherCollegeName || 'COLLEGE OF ENGINEERING').toUpperCase())}</div>
-          <div class="sub">APPROVED BY AICTE</div>
+          <div class="big">${esc((config.otherCollegeName || 'COLLEGE NAME').toUpperCase())}</div>
         </div>`
       : `<div class="header center">
           <div class="big" style="font-size:18px;letter-spacing:2px;">STUDENT CODE SUBMISSION RECORD</div>
@@ -994,6 +952,7 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
     .letterhead-img { display: block; width: 100%; max-height: 170px; object-fit: contain; margin: 0 auto; }
     .dyp-official { border-bottom: 2.5px solid #0B2C5F; padding-bottom: 10px; margin-bottom: 12px; }
     .dyp-top { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+    .dyp-lockup-img { display: block; width: 76%; max-width: 530px; height: auto; }
     .dyp-accred { font-size: 11px; font-weight: 700; color: #171717; text-align: right; line-height: 1.35; white-space: nowrap; }
     .dyp-vbar { width: 1px; height: 34px; background: #94a3b8; flex-shrink: 0; }
     .dyp-shield-img { width: 66px; height: auto; display: block; flex-shrink: 0; }
@@ -1070,7 +1029,7 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
     }
     <div class="footer">
       <strong>CForge Developed by Maaz Patwekar</strong>
-      <span>${esc(config.template === 'dypcet' ? 'D. Y. Patil College of Engineering & Technology, Kolhapur' : config.template === 'other' ? `${config.otherCollegeName} (Approved by AICTE)` : 'CForge Code Submission')}</span>
+      <span>${esc(config.template === 'dypcet' ? 'D. Y. Patil College of Engineering & Technology, Kolhapur' : config.template === 'other' ? config.otherCollegeName || 'College Name' : 'CForge Code Submission')}</span>
     </div>
   </div>
 </body>

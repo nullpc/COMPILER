@@ -85,46 +85,46 @@ export function LabReportModal({
 
   const [otherCollegeName, setOtherCollegeName] = useState(() => {
     try {
-      return localStorage.getItem('turboc_other_college_name') || 'Government College of Engineering';
-    } catch {
-      return 'Government College of Engineering';
-    }
+      const saved = localStorage.getItem('turboc_other_college_name');
+      if (saved && saved !== 'Government College of Engineering') return saved;
+    } catch {}
+    return 'College Name';
   });
 
   const [studentName, setStudentName] = useState(() => {
     try {
-      return localStorage.getItem('turboc_student_name') || 'Maaz Patwekar';
-    } catch {
-      return 'Maaz Patwekar';
-    }
+      const saved = localStorage.getItem('turboc_student_name');
+      if (saved && saved !== 'Maaz Patwekar') return saved;
+    } catch {}
+    return 'Student Name';
   });
   const [rollNo, setRollNo] = useState(() => {
     try {
-      return localStorage.getItem('turboc_student_roll') || '23CSE101';
-    } catch {
-      return '23CSE101';
-    }
+      const saved = localStorage.getItem('turboc_student_roll');
+      if (saved && saved !== '23CSE101') return saved;
+    } catch {}
+    return 'Roll No';
   });
   const [department, setDepartment] = useState(() => {
     try {
-      return localStorage.getItem('turboc_student_dept') || 'Computer Science & Engineering (CSE)';
+      return localStorage.getItem('turboc_student_dept') || 'Department / Branch';
     } catch {
-      return 'Computer Science & Engineering (CSE)';
+      return 'Department / Branch';
     }
   });
   const [yearClass, setYearClass] = useState(() => {
     try {
-      return localStorage.getItem('turboc_student_class') || 'S.Y. B.Tech';
-    } catch {
-      return 'S.Y. B.Tech';
-    }
+      const saved = localStorage.getItem('turboc_student_class');
+      if (saved && saved !== 'S.Y. B.Tech') return saved;
+    } catch {}
+    return 'Class / Year';
   });
   const [academicYear, setAcademicYear] = useState(() => {
     try {
-      return localStorage.getItem('turboc_academic_year') || '2025 - 2026';
-    } catch {
-      return '2025 - 2026';
-    }
+      const saved = localStorage.getItem('turboc_academic_year');
+      if (saved && saved !== '2025 - 2026') return saved;
+    } catch {}
+    return 'Academic Year';
   });
 
   // Formatting & content toggles
@@ -481,7 +481,7 @@ export function LabReportModal({
                 <div>
                   <div className="font-bold text-white text-xs">Outside of DYPCET</div>
                   <p className="text-[10px] text-neutral-400 mt-0.5">
-                    Custom College Name + Approved by AICTE
+                    Custom College Name
                   </p>
                 </div>
               </label>
@@ -848,38 +848,15 @@ export function LabReportModal({
             style={{ backgroundColor: '#ffffff', color: '#000000' }}
             className="bg-white text-black w-full max-w-[210mm] p-6 sm:p-10 shadow-[0_10px_35px_rgba(0,0,0,0.6)] border border-neutral-300 print-sheet font-sans text-xs leading-normal rounded-xs mb-4"
           >
-            {/* Header 1: Official DYPCET Letterhead (Ultra-Crisp Vector Typography + Official Shield) */}
+            {/* Header 1: Official DYPCET Letterhead (Exact Brand Logo Lockup + Crisp Vector Contact Details) */}
             {template === 'dypcet' ? (
               <div className="border-b-[2.5px] border-[#0B2C5F] pb-2.5 select-none">
-                <div className="flex items-center justify-end gap-3 sm:gap-3.5">
-                  <div className="text-right text-[10px] sm:text-[11px] font-bold leading-snug text-neutral-900 shrink-0">
-                    <div>Accredited by NAAC</div>
-                    <div>NBA Accredited Programs</div>
-                  </div>
-                  <div className="w-px h-9 bg-slate-400 shrink-0" />
+                <div className="flex justify-end">
                   <img
                     src={dypcetHeaderData?.dataUrl || dypcetHeaderUrl}
-                    alt="DYP Shield Emblem"
-                    className="w-14 sm:w-16 h-auto block shrink-0"
+                    alt="D Y Patil College of Engineering & Technology (An Empowered Autonomous Institute), Kasaba Bawada, Kolhapur"
+                    className="w-[82%] sm:w-[76%] max-w-[530px] h-auto block"
                   />
-                  <div className="text-left text-[#0B2C5F] leading-tight">
-                    <div className="text-xl sm:text-2xl font-black tracking-[0.14em] leading-none">
-                      D Y PATIL
-                    </div>
-                    <div className="font-serif text-xs sm:text-sm tracking-wide mt-0.5 leading-tight">
-                      <span>COLLEGE </span>
-                      <span className="italic font-bold">Of</span>
-                    </div>
-                    <div className="font-serif text-xs sm:text-sm tracking-wide leading-tight">
-                      ENGINEERING &amp; TECHNOLOGY
-                    </div>
-                    <div className="text-[8.5px] sm:text-[9.5px] font-semibold tracking-wide border-b border-[#0B2C5F] pb-0.5 mt-0.5">
-                      (AN EMPOWERED AUTONOMOUS INSTITUTE)
-                    </div>
-                    <div className="text-[7.5px] sm:text-[8.5px] font-semibold tracking-[0.12em] mt-0.5">
-                      KASABA BAWADA, KOLHAPUR
-                    </div>
-                  </div>
                 </div>
 
                 <div className="mt-2.5 text-right text-[9.5px] sm:text-[10px] text-neutral-800 space-y-0.5 leading-snug">
@@ -910,12 +887,9 @@ export function LabReportModal({
                   />
                 </div>
               ) : (
-                <div className="border-b-2 border-black pb-3 space-y-1 text-center select-none">
+                <div className="border-b-2 border-black pb-3 text-center select-none">
                   <div className="text-xl sm:text-2xl font-black uppercase tracking-wider text-black">
-                    {otherCollegeName || 'COLLEGE OF ENGINEERING'}
-                  </div>
-                  <div className="text-xs font-bold text-neutral-800 tracking-wide uppercase">
-                    Approved by AICTE
+                    {otherCollegeName || 'COLLEGE NAME'}
                   </div>
                 </div>
               )
@@ -1081,7 +1055,7 @@ export function LabReportModal({
                 {template === 'dypcet'
                   ? 'D. Y. Patil College of Engineering & Technology, Kolhapur'
                   : template === 'other'
-                  ? `${otherCollegeName} (Approved by AICTE)`
+                  ? otherCollegeName || 'College Name'
                   : 'CForge Code Submission'}
               </div>
               <div className="text-neutral-500">Page 1 of {estPages}</div>
