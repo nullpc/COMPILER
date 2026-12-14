@@ -50,6 +50,8 @@ export interface LabReportExportConfig {
   // Optional letterhead header image (official DYPCET banner or custom uploaded college letterhead)
   headerImageDataUrl?: string | null;
   headerImageAspect?: number;
+  // Optional embedded TrueType fonts (JetBrains Mono + Liberation Sans) for crisp modern PDF typography
+  pdfFonts?: LoadedPdfFonts | null;
 }
 
 export interface LoadedHeaderImage {
@@ -57,18 +59,84 @@ export interface LoadedHeaderImage {
   aspect: number;
 }
 
+export interface LoadedPdfFonts {
+  monoRegular: string;
+  monoBold: string;
+  monoItalic: string;
+  sansRegular: string;
+  sansBold: string;
+}
+
 const headerImageCache = new Map<string, LoadedHeaderImage>();
+let cachedPdfFonts: LoadedPdfFonts | null = null;
+let pdfFontsPromise: Promise<LoadedPdfFonts | null> | null = null;
 
 /**
- * Returns the deployment-safe URL for the built-in ultra-crisp official DYPCET logo lockup PNG.
+ * Returns the deployment-safe base URL prefix (supports GitHub Pages subpath e.g. /COMPILER/).
  */
-export function getDypcetHeaderUrl(): string {
+function getBasePrefix(): string {
   const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
-  return `${base.endsWith('/') ? base : `${base}/`}assets/dypcet-logo-lockup.png`;
+  return base.endsWith('/') ? base : `${base}/`;
 }
 
 /**
- * Loads an image URL (or object URL) into a PNG data URL + natural aspect ratio for jsPDF & HTML export.
+ * Returns the deployment-safe URL for the built-in ultra-high-resolution (4047x1024) official DYPCET full letterhead banner.
+ */
+export function getDypcetHeaderUrl(): string {
+  return `${getBasePrefix()}assets/aistudio/Gemini_Generated_Image_4p5jqo4p5jqo4p5j_c02c728b.jpg`;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    parts.push(String.fromCharCode(...sub));
+  }
+  return btoa(parts.join(''));
+}
+
+async function fetchFontBase64(url: string): Promise<string> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Font fetch failed (${res.status}): ${url}`);
+  const buf = await res.arrayBuffer();
+  return arrayBufferToBase64(buf);
+}
+
+/**
+ * Lazily loads & caches the embedded TrueType fonts (JetBrains Mono + Liberation Sans)
+ * for publication-grade vector PDF typography. Works 100% locally / on GitHub Pages.
+ */
+export function loadPdfFonts(): Promise<LoadedPdfFonts | null> {
+  if (cachedPdfFonts) return Promise.resolve(cachedPdfFonts);
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (!pdfFontsPromise) {
+    const prefix = `${getBasePrefix()}fonts/`;
+    pdfFontsPromise = Promise.all([
+      fetchFontBase64(`${prefix}JetBrainsMono-Regular.ttf`),
+      fetchFontBase64(`${prefix}JetBrainsMono-SemiBold.ttf`),
+      fetchFontBase64(`${prefix}JetBrainsMono-Italic.ttf`),
+      fetchFontBase64(`${prefix}LiberationSans-Regular.ttf`),
+      fetchFontBase64(`${prefix}LiberationSans-Bold.ttf`)
+    ])
+      .then(([monoRegular, monoBold, monoItalic, sansRegular, sansBold]) => {
+        cachedPdfFonts = { monoRegular, monoBold, monoItalic, sansRegular, sansBold };
+        return cachedPdfFonts;
+      })
+      .catch(() => {
+        pdfFontsPromise = null;
+        return null;
+      });
+  }
+  return pdfFontsPromise;
+}
+
+/**
+ * Loads an image URL (or object URL) into a high-quality data URL + natural aspect ratio for jsPDF & HTML export.
+ * Preserves JPEG encoding for .jpg/.jpeg sources to keep 4K banners razor-sharp and fast to download.
  */
 export function loadImageAsDataUrl(url: string): Promise<LoadedHeaderImage | null> {
   const cached = headerImageCache.get(url);
@@ -78,13 +146,15 @@ export function loadImageAsDataUrl(url: string): Promise<LoadedHeaderImage | nul
     return Promise.resolve(null);
   }
 
+  const isJpegSource = /\.jpe?g(\?.*)?$/i.test(url) || url.startsWith('data:image/jpeg');
+
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
-        const w = img.naturalWidth || 1800;
-        const h = img.naturalHeight || 449;
+        const w = img.naturalWidth || 4047;
+        const h = img.naturalHeight || 1024;
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
@@ -96,8 +166,11 @@ export function loadImageAsDataUrl(url: string): Promise<LoadedHeaderImage | nul
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = isJpegSource
+          ? canvas.toDataURL('image/jpeg', 0.96)
+          : canvas.toDataURL('image/png');
         const result: LoadedHeaderImage = {
-          dataUrl: canvas.toDataURL('image/png'),
+          dataUrl,
           aspect: w / h
         };
         headerImageCache.set(url, result);
@@ -112,26 +185,41 @@ export function loadImageAsDataUrl(url: string): Promise<LoadedHeaderImage | nul
 }
 
 /**
- * Sanitize text for standard PDF WinAnsi fonts (Helvetica / Courier) so
- * non-ASCII characters never render as garbled mojibake.
+ * Sanitize text for PDF rendering. When embedded TrueType Unicode fonts are loaded,
+ * clean typographic bullets and symbols (•, ·, ×, –, —) are preserved.
  */
-function sanitizePdfText(raw: string): string {
-  return String(raw ?? '')
+function sanitizePdfText(raw: string, unicodeFonts = false): string {
+  const normalized = String(raw ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/\t/g, '    ')
+    .replace(/\u00A0/g, ' ');
+
+  if (unicodeFonts) {
+    return normalized
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/\u2026/g, '...')
+      .replace(/\u2192/g, '->')
+      .replace(/\u2190/g, '<-')
+      .replace(/\u2264/g, '<=')
+      .replace(/\u2265/g, '>=')
+      .replace(/\u2260/g, '!=')
+      .replace(/[^\x09\x0A\x20-\x7E\xA1-\xFF\u2013\u2014\u2022]/g, '?');
+  }
+
+  return normalized
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
     .replace(/\u2026/g, '...')
-    .replace(/\u00B7|\u2022/g, '*')
+    .replace(/\u00B7|\u2022/g, '|')
     .replace(/\u2192/g, '->')
     .replace(/\u2190/g, '<-')
     .replace(/\u2264/g, '<=')
     .replace(/\u2265/g, '>=')
     .replace(/\u2260/g, '!=')
     .replace(/\u00D7/g, 'x')
-    .replace(/\u00A0/g, ' ')
     .replace(/[^\x09\x0A\x20-\x7E\xA1-\xFF]/g, '?');
 }
 
@@ -143,7 +231,7 @@ interface SyntaxSpan {
 }
 
 const CODE_TOKEN_REGEX =
-  /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^[ \t]*#[^\n]*)|(\b(?:int|char|float|double|void|long|short|signed|unsigned|struct|union|enum|typedef|auto|register|static|extern|const|volatile|return|if|else|switch|case|default|while|do|for|break|continue|goto|sizeof|inline|bool|true|false|NULL|nullptr|class|public|private|protected|virtual|override|template|typename|namespace|using|new|delete|this|vector|string|stack|queue|map|set|pair|printf|scanf|clrscr|getch|puts|gets|fgets|malloc|calloc|free|cin|cout|endl|std)\b)|(\b\d+(?:\.\d+)?\b|0x[0-9a-fA-F]+\b)/gm;
+  /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^[ \t]*#[^\n]*)|(\b(?:int|char|float|double|void|long|short|signed|unsigned|struct|union|enum|typedef|auto|register|static|extern|const|volatile|return|if|else|switch|case|default|while|do|for|break|continue|goto|sizeof|inline|bool|true|false|NULL|nullptr|class|public|private|protected|virtual|override|template|typename|namespace|using|new|delete|this|friend|operator|vector|string|stack|queue|map|set|pair|printf|scanf|clrscr|getch|puts|gets|fgets|malloc|calloc|free|cin|cout|endl|std)\b)|(\b\d+(?:\.\d+)?\b|0x[0-9a-fA-F]+\b)/gm;
 
 function tokenizeLineForPdf(line: string, syntaxColor: boolean): SyntaxSpan[] {
   if (!syntaxColor || !line) {
@@ -160,15 +248,15 @@ function tokenizeLineForPdf(line: string, syntaxColor: boolean): SyntaxSpan[] {
       spans.push({ text: line.slice(lastIdx, match.index), rgb: [15, 23, 42] });
     }
     if (match[1]) {
-      spans.push({ text: match[1], rgb: [100, 116, 139], italic: true }); // comment gray
+      spans.push({ text: match[1], rgb: [100, 116, 139], italic: true }); // comment slate italic
     } else if (match[2]) {
-      spans.push({ text: match[2], rgb: [21, 128, 61] }); // string green
+      spans.push({ text: match[2], rgb: [21, 128, 61] }); // string emerald
     } else if (match[3]) {
-      spans.push({ text: match[3], rgb: [126, 34, 206], bold: true }); // preprocessor purple
+      spans.push({ text: match[3], rgb: [126, 34, 206], bold: true }); // preprocessor royal purple
     } else if (match[4]) {
-      spans.push({ text: match[4], rgb: [29, 78, 216], bold: true }); // keyword blue
+      spans.push({ text: match[4], rgb: [29, 78, 216], bold: true }); // keyword cobalt blue
     } else if (match[5]) {
-      spans.push({ text: match[5], rgb: [180, 83, 9] }); // number amber
+      spans.push({ text: match[5], rgb: [180, 83, 9] }); // number burnt amber
     }
     lastIdx = match.index + match[0].length;
   }
@@ -180,19 +268,101 @@ function tokenizeLineForPdf(line: string, syntaxColor: boolean): SyntaxSpan[] {
 }
 
 /**
- * Wrap a single code line into segments fitting within `maxChars` columns,
- * preserving syntax colors across wrapped chunks.
+ * Wrap a plain text line (e.g. console output) into segments fitting within `maxChars` columns,
+ * preferring clean word boundaries when available.
  */
 function wrapCodeLine(line: string, maxChars: number): string[] {
   if (line.length <= maxChars) return [line];
   const chunks: string[] = [];
   let remaining = line;
   while (remaining.length > maxChars) {
-    chunks.push(remaining.slice(0, maxChars));
-    remaining = remaining.slice(maxChars);
+    let splitAt = maxChars;
+    const lookback = Math.min(18, Math.floor(maxChars * 0.25));
+    for (let i = maxChars; i > maxChars - lookback; i--) {
+      if (remaining[i] === ' ') {
+        splitAt = i;
+        break;
+      }
+    }
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt).replace(/^ /, '');
   }
   if (remaining.length > 0) chunks.push(remaining);
   return chunks;
+}
+
+/**
+ * Slice a full tokenized line into clean visual wrapped rows while preserving
+ * syntax highlighting across line breaks and adding neat hanging indentation.
+ */
+function wrapSyntaxSpans(
+  rawLine: string,
+  fullSpans: SyntaxSpan[],
+  maxChars: number
+): SyntaxSpan[][] {
+  if (rawLine.length <= maxChars) {
+    return [fullSpans];
+  }
+
+  const leadingSpaces = rawLine.match(/^[ ]*/)?.[0].length ?? 0;
+  const contIndentLen = Math.min(leadingSpaces + 4, Math.floor(maxChars * 0.35));
+  const contIndentStr = ' '.repeat(contIndentLen);
+
+  // Slice spans across character offsets [start, end)
+  const sliceSpans = (start: number, end: number): SyntaxSpan[] => {
+    const out: SyntaxSpan[] = [];
+    let pos = 0;
+    for (const sp of fullSpans) {
+      const spStart = pos;
+      const spEnd = pos + sp.text.length;
+      pos = spEnd;
+      if (spEnd <= start || spStart >= end) continue;
+      const from = Math.max(0, start - spStart);
+      const to = Math.min(sp.text.length, end - spStart);
+      if (to > from) {
+        out.push({
+          text: sp.text.slice(from, to),
+          rgb: sp.rgb,
+          bold: sp.bold,
+          italic: sp.italic
+        });
+      }
+    }
+    return out;
+  };
+
+  const rows: SyntaxSpan[][] = [];
+  let cursor = 0;
+  let isFirst = true;
+
+  while (cursor < rawLine.length) {
+    const budget = isFirst ? maxChars : Math.max(20, maxChars - contIndentLen);
+    if (rawLine.length - cursor <= budget) {
+      const seg = sliceSpans(cursor, rawLine.length);
+      rows.push(isFirst ? seg : [{ text: contIndentStr, rgb: [15, 23, 42] }, ...seg]);
+      break;
+    }
+
+    let splitAt = cursor + budget;
+    const minBreak = Math.max(cursor + Math.floor(budget * 0.65), cursor + 12);
+    for (let i = splitAt; i >= minBreak; i--) {
+      const ch = rawLine[i - 1];
+      if (ch === ' ' || ch === ',' || ch === '(' || ch === ';' || ch === '+' || ch === '-') {
+        splitAt = i;
+        break;
+      }
+    }
+
+    const seg = sliceSpans(cursor, splitAt);
+    rows.push(isFirst ? seg : [{ text: contIndentStr, rgb: [15, 23, 42] }, ...seg]);
+    cursor = splitAt;
+    while (cursor < rawLine.length && rawLine[cursor] === ' ') {
+      cursor++;
+    }
+    isFirst = false;
+  }
+
+  return rows;
 }
 
 /**
@@ -216,7 +386,7 @@ export function buildReportFileName(config: LabReportExportConfig, ext: 'pdf' | 
 }
 
 /**
- * Generate a 100% Native Vector A4 PDF document using jsPDF.
+ * Generate a 100% Native Vector A4 PDF document using jsPDF with embedded JetBrains Mono & Liberation Sans.
  */
 export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF {
   const doc = new jsPDF({
@@ -226,37 +396,63 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     compress: true
   });
 
+  // Register crisp embedded TrueType fonts when provided (fallback gracefully to standard PDF fonts)
+  let hasCustomFonts = false;
+  if (config.pdfFonts) {
+    try {
+      const f = config.pdfFonts;
+      doc.addFileToVFS('JetBrainsMono-Regular.ttf', f.monoRegular);
+      doc.addFont('JetBrainsMono-Regular.ttf', 'JetBrainsMono', 'normal');
+      doc.addFileToVFS('JetBrainsMono-SemiBold.ttf', f.monoBold);
+      doc.addFont('JetBrainsMono-SemiBold.ttf', 'JetBrainsMono', 'bold');
+      doc.addFileToVFS('JetBrainsMono-Italic.ttf', f.monoItalic);
+      doc.addFont('JetBrainsMono-Italic.ttf', 'JetBrainsMono', 'italic');
+      doc.addFileToVFS('LiberationSans-Regular.ttf', f.sansRegular);
+      doc.addFont('LiberationSans-Regular.ttf', 'LiberationSans', 'normal');
+      doc.addFileToVFS('LiberationSans-Bold.ttf', f.sansBold);
+      doc.addFont('LiberationSans-Bold.ttf', 'LiberationSans', 'bold');
+      hasCustomFonts = true;
+    } catch {
+      hasCustomFonts = false;
+    }
+  }
+
+  const SANS = hasCustomFonts ? 'LiberationSans' : 'helvetica';
+  const MONO = hasCustomFonts ? 'JetBrainsMono' : 'courier';
+  const BULLET = hasCustomFonts ? '•' : '|';
+  const cleanText = (raw: string) => sanitizePdfText(raw, hasCustomFonts);
+
   const PAGE_W = 210;
   const PAGE_H = 297;
-  const MARGIN_X = 14;
-  const MARGIN_TOP = 14;
-  const MARGIN_BOTTOM = 16;
-  const CONTENT_W = PAGE_W - MARGIN_X * 2; // 182mm
+  const MARGIN_X = 12.5;
+  const MARGIN_TOP = 13.5;
+  const MARGIN_BOTTOM = 15.5;
+  const CONTENT_W = PAGE_W - MARGIN_X * 2; // 185mm
   const MAX_Y = PAGE_H - MARGIN_BOTTOM;
 
   let y = MARGIN_TOP;
 
   const drawRunningHeader = () => {
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(SANS, 'bold');
     doc.setFontSize(8);
     doc.setTextColor(71, 85, 105);
-    const leftLabel = sanitizePdfText(
+    const leftLabel = cleanText(
       config.template === 'dypcet'
-        ? `DYPCET · ${config.filename}`
+        ? `DYPCET  ${BULLET}  ${config.filename}`
         : config.template === 'other'
-        ? `${config.otherCollegeName || 'Lab Report'} · ${config.filename}`
-        : `CForge · ${config.filename}`
+        ? `${config.otherCollegeName || 'Lab Report'}  ${BULLET}  ${config.filename}`
+        : `CForge  ${BULLET}  ${config.filename}`
     );
-    const rightLabel = sanitizePdfText(
+    const rightLabel = cleanText(
       config.template === 'none'
         ? config.studentName
         : `${config.studentName}${config.rollNo ? ` (${config.rollNo})` : ''}`
     );
-    doc.text(leftLabel, MARGIN_X, 9.5);
-    doc.text(rightLabel, PAGE_W - MARGIN_X, 9.5, { align: 'right' });
+    doc.text(leftLabel, MARGIN_X, 9.2);
+    doc.text(rightLabel, PAGE_W - MARGIN_X, 9.2, { align: 'right' });
     doc.setDrawColor(203, 213, 225);
     doc.setLineWidth(0.25);
-    doc.line(MARGIN_X, 11.2, PAGE_W - MARGIN_X, 11.2);
+    doc.line(MARGIN_X, 11.0, PAGE_W - MARGIN_X, 11.0);
     y = MARGIN_TOP + 2;
   };
 
@@ -268,52 +464,51 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   };
 
   // =========================================================================
-  // 1. COLLEGE / DOCUMENT HEADER (Page 1) — Infinite-Sharpness Vector Typography
+  // 1. COLLEGE / DOCUMENT HEADER (Page 1) — Crisp Official Letterhead + Vector Typography
   // =========================================================================
   let usedOfficialBannerWithRule = false;
 
   if (config.template === 'dypcet') {
-    const headerStartY = y - 1;
-    const rightEdge = PAGE_W - MARGIN_X; // 198 mm
+    const headerStartY = y - 2.5;
+    const rightEdge = PAGE_W - MARGIN_X;
     const DYP_NAVY: [number, number, number] = [11, 44, 95]; // #0B2C5F
 
-    // Helper for crisp right-aligned mixed normal/bold text lines
-    const drawRightSegments = (
-      segments: Array<{ text: string; bold?: boolean }>,
-      yPos: number,
-      sizePt: number,
-      color: [number, number, number]
-    ) => {
-      doc.setFontSize(sizePt);
-      doc.setTextColor(color[0], color[1], color[2]);
-      let totalW = 0;
-      const widths = segments.map((seg) => {
-        doc.setFont('helvetica', seg.bold ? 'bold' : 'normal');
-        const w = doc.getTextWidth(seg.text);
-        totalW += w;
-        return w;
-      });
-      let cx = rightEdge - totalW;
-      segments.forEach((seg, idx) => {
-        doc.setFont('helvetica', seg.bold ? 'bold' : 'normal');
-        doc.text(seg.text, cx, yPos);
-        cx += widths[idx];
-      });
-    };
-
-    // 1a. Exact Official DYPCET Brand Logo Lockup (authentic font + DYP shield + NAAC/NBA, right-aligned)
-    let lockupBottomY = headerStartY + 25.5;
     if (config.headerImageDataUrl) {
-      const aspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 2011 / 398;
-      const logoW = 140; // mm (matches exact official DYPCET letterhead proportion on A4)
-      const logoH = logoW / aspect; // ~27.7 mm
-      const logoX = rightEdge - logoW;
-      doc.addImage(config.headerImageDataUrl, 'PNG', logoX, headerStartY, logoW, logoH, undefined, 'FAST');
-      lockupBottomY = headerStartY + logoH;
+      // Complete ultra-HD (4047x1024) official DYPCET letterhead banner (includes logo, contact lines & bottom navy rule)
+      const aspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 4047 / 1024;
+      const bannerW = CONTENT_W;
+      const bannerH = bannerW / aspect;
+      const imgFormat = config.headerImageDataUrl.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
+      doc.addImage(config.headerImageDataUrl, imgFormat, MARGIN_X, headerStartY, bannerW, bannerH, undefined, 'FAST');
+      y = headerStartY + bannerH + 3.2;
+      usedOfficialBannerWithRule = true;
     } else {
-      // Clean vector fallback if ever invoked headless without DOM image
+      // Clean vector fallback if ever invoked headless without banner image
+      const drawRightSegments = (
+        segments: Array<{ text: string; bold?: boolean }>,
+        yPos: number,
+        sizePt: number,
+        color: [number, number, number]
+      ) => {
+        doc.setFontSize(sizePt);
+        doc.setTextColor(color[0], color[1], color[2]);
+        let totalW = 0;
+        const widths = segments.map((seg) => {
+          doc.setFont(SANS, seg.bold ? 'bold' : 'normal');
+          const w = doc.getTextWidth(seg.text);
+          totalW += w;
+          return w;
+        });
+        let cx = rightEdge - totalW;
+        segments.forEach((seg, idx) => {
+          doc.setFont(SANS, seg.bold ? 'bold' : 'normal');
+          doc.text(seg.text, cx, yPos);
+          cx += widths[idx];
+        });
+      };
+
       const dividerX = 112.0;
-      doc.setFont('helvetica', 'bold');
+      doc.setFont(SANS, 'bold');
       doc.setFontSize(8.2);
       doc.setTextColor(23, 23, 23);
       doc.text('Accredited by NAAC', dividerX - 3, headerStartY + 9.2, { align: 'right' });
@@ -322,7 +517,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       doc.setLineWidth(0.3);
       doc.line(dividerX, headerStartY + 6.4, dividerX, headerStartY + 14.8);
       const tx = dividerX + 24;
-      doc.setFont('helvetica', 'bold');
+      doc.setFont(SANS, 'bold');
       doc.setFontSize(18.5);
       doc.setTextColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
       doc.text('D Y PATIL', tx, headerStartY + 6.2, { charSpace: 0.7 });
@@ -331,56 +526,50 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       doc.text('COLLEGE Of', tx, headerStartY + 11.1);
       doc.setFontSize(11.2);
       doc.text('ENGINEERING & TECHNOLOGY', tx, headerStartY + 15.5);
-      doc.setFont('helvetica', 'normal');
+      doc.setFont(SANS, 'normal');
       doc.setFontSize(7.8);
       doc.text('(AN EMPOWERED AUTONOMOUS INSTITUTE)', tx, headerStartY + 19.0);
       doc.setFontSize(6.9);
       doc.text('KASABA BAWADA, KOLHAPUR', tx, headerStartY + 23.1);
-      lockupBottomY = headerStartY + 24.5;
+      const lockupBottomY = headerStartY + 24.5;
+
+      doc.setFont(SANS, 'normal');
+      doc.setFontSize(7.4);
+      doc.setTextColor(30, 41, 59);
+      doc.text(
+        'Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra & Affiliated to Shivaji University Kolhapur.',
+        rightEdge,
+        lockupBottomY + 3.6,
+        { align: 'right' }
+      );
+      drawRightSegments(
+        [
+          { text: 'Address: ' },
+          { text: 'Kasaba Bawada, Kolhapur-416006', bold: true },
+          { text: '  |  Phone: ' },
+          { text: '0231-2601431/33', bold: true }
+        ],
+        lockupBottomY + 7.5,
+        7.9,
+        [23, 23, 23]
+      );
+      drawRightSegments(
+        [
+          { text: 'Email: ' },
+          { text: 'info.dypcet@dypgroup.edu.in', bold: false },
+          { text: '  |  Website: ' },
+          { text: 'coek.dypgroup.edu.in', bold: false }
+        ],
+        lockupBottomY + 11.3,
+        7.9,
+        [23, 23, 23]
+      );
+      doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
+      doc.setLineWidth(0.75);
+      doc.line(MARGIN_X, lockupBottomY + 14.3, rightEdge, lockupBottomY + 14.3);
+      y = lockupBottomY + 17.6;
+      usedOfficialBannerWithRule = true;
     }
-
-    // 1b. Official Affiliation, Address, Phone, Email & Website Lines (100% Crisp Vector Text, right-aligned)
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.4);
-    doc.setTextColor(30, 41, 59);
-    doc.text(
-      'Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra & Affiliated to Shivaji University, Kolhapur.',
-      rightEdge,
-      lockupBottomY + 3.6,
-      { align: 'right' }
-    );
-
-    drawRightSegments(
-      [
-        { text: 'Address: ' },
-        { text: 'Kasaba Bawada, Kolhapur-416006', bold: true },
-        { text: '  |  Phone: ' },
-        { text: '0231-2601431/33', bold: true }
-      ],
-      lockupBottomY + 7.6,
-      7.9,
-      [23, 23, 23]
-    );
-
-    drawRightSegments(
-      [
-        { text: 'Email: ' },
-        { text: 'info.dypcet@dypgroup.edu.in', bold: false },
-        { text: '  |  Website: ' },
-        { text: 'coek.dypgroup.edu.in', bold: false }
-      ],
-      lockupBottomY + 11.4,
-      7.9,
-      [23, 23, 23]
-    );
-
-    // 1c. Full-Width Official Navy Horizontal Rule
-    doc.setDrawColor(DYP_NAVY[0], DYP_NAVY[1], DYP_NAVY[2]);
-    doc.setLineWidth(0.75);
-    doc.line(MARGIN_X, lockupBottomY + 14.4, rightEdge, lockupBottomY + 14.4);
-
-    y = lockupBottomY + 17.8;
-    usedOfficialBannerWithRule = true;
   } else if (config.template === 'other') {
     if (config.headerImageDataUrl) {
       const aspect = config.headerImageAspect && config.headerImageAspect > 0 ? config.headerImageAspect : 4;
@@ -391,11 +580,12 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         imgW = imgH * aspect;
       }
       const imgX = MARGIN_X + (CONTENT_W - imgW) / 2;
-      doc.addImage(config.headerImageDataUrl, 'PNG', imgX, y - 1.5, imgW, imgH, undefined, 'FAST');
+      const imgFormat = config.headerImageDataUrl.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
+      doc.addImage(config.headerImageDataUrl, imgFormat, imgX, y - 1.5, imgW, imgH, undefined, 'FAST');
       y += imgH + 1.5;
     } else {
-      const collegeTitle = sanitizePdfText((config.otherCollegeName || 'COLLEGE NAME').toUpperCase());
-      doc.setFont('helvetica', 'bold');
+      const collegeTitle = cleanText((config.otherCollegeName || 'COLLEGE NAME').toUpperCase());
+      doc.setFont(SANS, 'bold');
       doc.setFontSize(14);
       doc.setTextColor(0, 0, 0);
       const wrappedTitle = doc.splitTextToSize(collegeTitle, CONTENT_W - 8);
@@ -406,12 +596,12 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       y += 2;
     }
   } else {
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(SANS, 'bold');
     doc.setFontSize(13);
     doc.setTextColor(0, 0, 0);
     doc.text('STUDENT CODE SUBMISSION RECORD', PAGE_W / 2, y + 4.5, { align: 'center' });
     y += 7.5;
-    doc.setFont('courier', 'normal');
+    doc.setFont(SANS, 'normal');
     doc.setFontSize(8);
     doc.setTextColor(71, 85, 105);
     doc.text('CForge Developed by Maaz Patwekar', PAGE_W / 2, y + 1, { align: 'center' });
@@ -436,68 +626,68 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     doc.setFillColor(248, 250, 252);
     doc.setDrawColor(30, 41, 59);
     doc.setLineWidth(0.35);
-    doc.rect(MARGIN_X, y, CONTENT_W, boxH, 'FD');
+    doc.roundedRect(MARGIN_X, y, CONTENT_W, boxH, 0.8, 0.8, 'FD');
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(51, 65, 85);
+    doc.text('Student Name:', MARGIN_X + 3.2, y + 6.0);
     doc.setTextColor(15, 23, 42);
-    doc.text('Student Name:', MARGIN_X + 3, y + 6);
-    doc.setFont('helvetica', 'bold');
-    doc.text(sanitizePdfText(config.studentName || 'Student').toUpperCase(), MARGIN_X + 28, y + 6);
+    doc.text(cleanText(config.studentName || 'Student').toUpperCase(), MARGIN_X + 28, y + 6.0);
 
-    doc.setFont('courier', 'normal');
+    doc.setFont(SANS, 'normal');
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
-    doc.text('Code Record', PAGE_W - MARGIN_X - 3, y + 6, { align: 'right' });
+    doc.text('Code Record', PAGE_W - MARGIN_X - 3.2, y + 6.0, { align: 'right' });
 
     y += boxH + 4.5;
   } else {
     const showExtraRow =
       config.includeAcademicSections &&
       (config.practicalNo.trim() || config.subjectName.trim() || config.dateStr.trim());
-    const boxH = showExtraRow ? 22 : 16;
+    const boxH = showExtraRow ? 22 : 15.8;
 
     doc.setFillColor(248, 250, 252);
     doc.setDrawColor(30, 41, 59);
     doc.setLineWidth(0.35);
-    doc.rect(MARGIN_X, y, CONTENT_W, boxH, 'FD');
+    doc.roundedRect(MARGIN_X, y, CONTENT_W, boxH, 0.8, 0.8, 'FD');
 
-    const col1 = MARGIN_X + 3;
-    const col2 = MARGIN_X + 76;
+    const col1 = MARGIN_X + 3.2;
+    const col2 = MARGIN_X + 77;
     const col3 = MARGIN_X + 132;
 
     const drawField = (label: string, value: string, xPos: number, yPos: number, maxW: number, mono = false) => {
-      doc.setFont('helvetica', 'bold');
+      doc.setFont(SANS, 'normal');
       doc.setFontSize(8.2);
-      doc.setTextColor(51, 65, 85);
+      doc.setTextColor(71, 85, 105);
       doc.text(label, xPos, yPos);
       const labelW = doc.getTextWidth(label) + 1.5;
 
-      doc.setFont(mono ? 'courier' : 'helvetica', 'bold');
-      doc.setFontSize(8.2);
-      doc.setTextColor(0, 0, 0);
-      const cleanVal = sanitizePdfText(value || '-');
+      doc.setFont(mono ? MONO : SANS, 'bold');
+      doc.setFontSize(mono ? 8.1 : 8.3);
+      doc.setTextColor(15, 23, 42);
+      const cleanVal = cleanText(value || '-');
       const truncated = doc.splitTextToSize(cleanVal, Math.max(15, maxW - labelW))[0] || '';
       doc.text(truncated, xPos + labelW, yPos);
     };
 
     // Row 1
-    drawField('Student Name:', (config.studentName || 'Student').toUpperCase(), col1, y + 5.2, 71);
-    drawField('Roll No. / PRN:', config.rollNo, col2, y + 5.2, 54, true);
-    drawField('Class:', config.yearClass, col3, y + 5.2, 48);
+    drawField('Student Name:', (config.studentName || 'Student').toUpperCase(), col1, y + 5.4, 72);
+    drawField('Roll No. / PRN:', config.rollNo, col2, y + 5.4, 53, true);
+    drawField('Class:', config.yearClass, col3, y + 5.4, 50);
 
     // Row 2
-    drawField('Academic Year:', config.academicYear, col1, y + 11.2, 71);
-    drawField('Branch:', config.department, col2, y + 11.2, 102);
+    drawField('Academic Year:', config.academicYear, col1, y + 11.4, 72);
+    drawField('Branch:', config.department, col2, y + 11.4, 105);
 
     // Optional Row 3 (Practical No, Subject, Date)
     if (showExtraRow) {
       doc.setDrawColor(203, 213, 225);
       doc.setLineWidth(0.2);
-      doc.line(MARGIN_X + 2, y + 14.5, PAGE_W - MARGIN_X - 2, y + 14.5);
-      drawField('Practical No.:', config.practicalNo || '-', col1, y + 19.2, 71);
-      drawField('Subject:', config.subjectName || '-', col2, y + 19.2, 54);
-      drawField('Date:', config.dateStr || '-', col3, y + 19.2, 48);
+      doc.line(MARGIN_X + 2.5, y + 14.5, PAGE_W - MARGIN_X - 2.5, y + 14.5);
+      drawField('Practical No.:', config.practicalNo || '-', col1, y + 19.2, 72);
+      drawField('Subject:', config.subjectName || '-', col2, y + 19.2, 53);
+      drawField('Date:', config.dateStr || '-', col3, y + 19.2, 50, true);
     }
 
     y += boxH + 4.5;
@@ -508,19 +698,19 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   // =========================================================================
   if (config.includeAcademicSections && config.aimText.trim()) {
     ensureSpace(16);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(0, 0, 0);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(15, 23, 42);
     doc.text('AIM / PROBLEM STATEMENT:', MARGIN_X, y + 3);
     doc.setDrawColor(15, 23, 42);
     doc.setLineWidth(0.3);
     doc.line(MARGIN_X, y + 4.5, PAGE_W - MARGIN_X, y + 4.5);
     y += 7;
 
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(SANS, 'normal');
     doc.setFontSize(9);
     doc.setTextColor(30, 41, 59);
-    const aimLines = doc.splitTextToSize(sanitizePdfText(config.aimText.trim()), CONTENT_W);
+    const aimLines = doc.splitTextToSize(cleanText(config.aimText.trim()), CONTENT_W);
     for (const line of aimLines) {
       ensureSpace(5);
       doc.text(line, MARGIN_X, y + 2.5);
@@ -530,45 +720,44 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   }
 
   // =========================================================================
-  // 4. SOURCE CODE SECTION (Line-by-Line Vector Pagination!)
+  // 4. SOURCE CODE SECTION (JetBrains Mono + Smart Wrapping + Line-by-Line Pagination)
   // =========================================================================
-  const cleanCode = sanitizePdfText(config.code);
+  const cleanCode = cleanText(config.code);
   const rawCodeLines = cleanCode.split('\n');
   const langLabel = config.filename.toLowerCase().endsWith('.cpp') ? 'C++' : 'C';
 
   ensureSpace(18);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(0, 0, 0);
-  doc.text(`SOURCE CODE: ${sanitizePdfText(config.filename)}`, MARGIN_X, y + 3);
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`SOURCE CODE:  ${cleanText(config.filename)}`, MARGIN_X, y + 3);
 
-  doc.setFont('courier', 'normal');
-  doc.setFontSize(7.8);
+  doc.setFont(MONO, 'normal');
+  doc.setFontSize(7.6);
   doc.setTextColor(71, 85, 105);
-  doc.text(`${rawCodeLines.length} lines  *  ${langLabel}`, PAGE_W - MARGIN_X, y + 3, { align: 'right' });
+  doc.text(`${rawCodeLines.length} lines  ${BULLET}  ${langLabel}`, PAGE_W - MARGIN_X, y + 3, { align: 'right' });
 
   doc.setDrawColor(15, 23, 42);
   doc.setLineWidth(0.35);
   doc.line(MARGIN_X, y + 4.6, PAGE_W - MARGIN_X, y + 4.6);
-  y += 6.5;
+  y += 6.4;
 
   // Code box geometry & exact monospace metrics
   const fontSize = config.codeFontSize; // 8 | 9 | 10 pt
-  const lineH = fontSize === 8 ? 3.7 : fontSize === 9 ? 4.2 : 4.7;
-  doc.setFont('courier', 'normal');
+  const lineH = fontSize === 8 ? 3.8 : fontSize === 9 ? 4.3 : 4.8;
+  doc.setFont(MONO, 'normal');
   doc.setFontSize(fontSize);
-  const charW = doc.getTextWidth('M'); // exact mm width per monospace char
+  const charW = doc.getTextWidth('M'); // exact mm width per monospace glyph
   const gutterDigits = Math.max(3, String(rawCodeLines.length).length);
-  const gutterW = gutterDigits * charW + 4.5;
-  const codeStartX = MARGIN_X + gutterW + 2.5;
-  const availCodeW = CONTENT_W - gutterW - 4.5;
-  const maxCharsPerLine = Math.max(40, Math.floor(availCodeW / charW));
+  const gutterW = gutterDigits * charW + 3.8;
+  const codeStartX = MARGIN_X + gutterW + 2.2;
+  const availCodeW = CONTENT_W - gutterW - 4.0;
+  const maxCharsPerLine = Math.max(44, Math.floor(availCodeW / charW));
   const useSyntaxColor = config.codeStyle === 'syntax';
 
-  // Expand all code lines into wrapped visual rows
+  // Tokenize full lines first so strings/comments keep accurate colors even when wrapped!
   interface VisualCodeRow {
     lineNum: number | null;
-    text: string;
     spans: SyntaxSpan[];
   }
 
@@ -576,51 +765,47 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   let inBlockComment = false;
 
   rawCodeLines.forEach((rawLine, idx) => {
-    const wrapped = wrapCodeLine(rawLine, maxCharsPerLine);
-    wrapped.forEach((chunk, wIdx) => {
-      let spans: SyntaxSpan[];
-      if (useSyntaxColor) {
-        if (inBlockComment) {
-          const endIdx = chunk.indexOf('*/');
-          if (endIdx === -1) {
-            spans = [{ text: chunk, rgb: [100, 116, 139], italic: true }];
-          } else {
-            inBlockComment = false;
-            spans = [
-              { text: chunk.slice(0, endIdx + 2), rgb: [100, 116, 139], italic: true },
-              ...tokenizeLineForPdf(chunk.slice(endIdx + 2), true)
-            ];
-          }
+    let fullSpans: SyntaxSpan[];
+    if (useSyntaxColor) {
+      if (inBlockComment) {
+        const endIdx = rawLine.indexOf('*/');
+        if (endIdx === -1) {
+          fullSpans = [{ text: rawLine, rgb: [100, 116, 139], italic: true }];
         } else {
-          spans = tokenizeLineForPdf(chunk, true);
-          // Track unclosed /* on this line
-          const stripped = chunk.replace(/"(?:\\.|[^"\\])*"/g, '').replace(/\/\/.*$/, '');
-          const lastOpen = stripped.lastIndexOf('/*');
-          const lastClose = stripped.lastIndexOf('*/');
-          if (lastOpen !== -1 && lastOpen > lastClose) {
-            inBlockComment = true;
-          }
+          inBlockComment = false;
+          fullSpans = [
+            { text: rawLine.slice(0, endIdx + 2), rgb: [100, 116, 139], italic: true },
+            ...tokenizeLineForPdf(rawLine.slice(endIdx + 2), true)
+          ];
         }
       } else {
-        spans = [{ text: chunk, rgb: [0, 0, 0] }];
+        fullSpans = tokenizeLineForPdf(rawLine, true);
+        const stripped = rawLine.replace(/"(?:\\.|[^"\\])*"/g, '').replace(/\/\/.*$/, '');
+        const lastOpen = stripped.lastIndexOf('/*');
+        const lastClose = stripped.lastIndexOf('*/');
+        if (lastOpen !== -1 && lastOpen > lastClose) {
+          inBlockComment = true;
+        }
       }
+    } else {
+      fullSpans = [{ text: rawLine, rgb: [15, 23, 42] }];
+    }
 
+    const wrappedRows = wrapSyntaxSpans(rawLine, fullSpans, maxCharsPerLine);
+    wrappedRows.forEach((spans, wIdx) => {
       visualRows.push({
         lineNum: wIdx === 0 ? idx + 1 : null,
-        text: chunk,
         spans
       });
     });
   });
 
-  // Render code rows across pages with clean bordered boxes & line-number gutter
+  // Render code rows across pages with clean bordered boxes & subtle gutter
   let boxTopY = y;
   const drawCodeBoxChrome = (topY: number, bottomY: number) => {
-    // Outer border
     doc.setDrawColor(148, 163, 184);
     doc.setLineWidth(0.3);
     doc.rect(MARGIN_X, topY, CONTENT_W, bottomY - topY, 'S');
-    // Gutter divider line
     doc.setDrawColor(226, 232, 240);
     doc.setLineWidth(0.25);
     doc.line(MARGIN_X + gutterW, topY, MARGIN_X + gutterW, bottomY);
@@ -632,7 +817,6 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     const row = visualRows[r];
 
     if (y + lineH + 2 > MAX_Y) {
-      // Close box on current page cleanly
       drawCodeBoxChrome(boxTopY, y + 1.5);
       doc.addPage();
       drawRunningHeader();
@@ -640,25 +824,30 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       y += 2;
     }
 
-    // Subtle gutter background strip for this row
+    // Subtle gutter background strip
     doc.setFillColor(248, 250, 252);
     doc.rect(MARGIN_X + 0.15, y - 0.5, gutterW - 0.3, lineH, 'F');
 
-    // Line number
+    // Line number (or subtle continuation dot when wrapped)
     if (row.lineNum !== null) {
-      doc.setFont('courier', 'normal');
-      doc.setFontSize(fontSize - 0.5);
+      doc.setFont(MONO, 'normal');
+      doc.setFontSize(Math.max(7, fontSize - 0.8));
       doc.setTextColor(148, 163, 184);
-      doc.text(String(row.lineNum), MARGIN_X + gutterW - 2, y + lineH * 0.72, { align: 'right' });
+      doc.text(String(row.lineNum), MARGIN_X + gutterW - 1.8, y + lineH * 0.72, { align: 'right' });
+    } else {
+      doc.setFont(MONO, 'normal');
+      doc.setFontSize(Math.max(7, fontSize - 1));
+      doc.setTextColor(203, 213, 225);
+      doc.text(BULLET, MARGIN_X + gutterW - 2.0, y + lineH * 0.72, { align: 'right' });
     }
 
-    // Syntax spans
+    // Syntax spans rendered in crisp JetBrains Mono
     let cx = codeStartX;
     doc.setFontSize(fontSize);
     for (const sp of row.spans) {
       if (!sp.text) continue;
       const style = sp.bold ? 'bold' : sp.italic ? 'italic' : 'normal';
-      doc.setFont('courier', style);
+      doc.setFont(MONO, style);
       doc.setTextColor(sp.rgb[0], sp.rgb[1], sp.rgb[2]);
       doc.text(sp.text, cx, y + lineH * 0.72);
       cx += sp.text.length * charW;
@@ -677,25 +866,25 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   // =========================================================================
   if (config.includeOutput) {
     ensureSpace(20);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(0, 0, 0);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(15, 23, 42);
     doc.text('PROGRAM EXECUTION OUTPUT:', MARGIN_X, y + 3);
     doc.setDrawColor(15, 23, 42);
     doc.setLineWidth(0.35);
     doc.line(MARGIN_X, y + 4.6, PAGE_W - MARGIN_X, y + 4.6);
-    y += 6.5;
+    y += 6.4;
 
-    const cleanOut = sanitizePdfText(
+    const cleanOut = cleanText(
       config.outputText.trim() ||
         'CForge Runtime Engine\nProcess completed with Exit Code: 0 (Normal Termination)'
     );
     const outFontSize = 8.5;
-    const outLineH = 4.0;
-    doc.setFont('courier', 'normal');
+    const outLineH = 4.1;
+    doc.setFont(MONO, 'normal');
     doc.setFontSize(outFontSize);
     const outCharW = doc.getTextWidth('M');
-    const outMaxChars = Math.max(45, Math.floor((CONTENT_W - 8) / outCharW));
+    const outMaxChars = Math.max(48, Math.floor((CONTENT_W - 8) / outCharW));
 
     const wrappedOutLines: string[] = [];
     cleanOut.split('\n').forEach((line) => {
@@ -723,12 +912,12 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         doc.setDrawColor(15, 23, 42);
       } else {
         doc.setFillColor(248, 250, 252);
-        doc.setDrawColor(71, 85, 105);
+        doc.setDrawColor(100, 116, 139);
       }
       doc.setLineWidth(0.35);
-      doc.rect(MARGIN_X, y, CONTENT_W, boxH, 'FD');
+      doc.roundedRect(MARGIN_X, y, CONTENT_W, boxH, 0.8, 0.8, 'FD');
 
-      doc.setFont('courier', 'normal');
+      doc.setFont(MONO, 'normal');
       doc.setFontSize(outFontSize);
       if (isDark) doc.setTextColor(74, 222, 128);
       else doc.setTextColor(15, 23, 42);
@@ -759,10 +948,10 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       const imgH = 102;
       ensureSpace(imgH + 14);
 
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(0, 0, 0);
-      doc.text('BGI GRAPHICS OUTPUT (640 x 480 VGA):', MARGIN_X, y + 3);
+      doc.setFont(SANS, 'bold');
+      doc.setFontSize(8.8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`BGI GRAPHICS OUTPUT (640 ${hasCustomFonts ? '×' : 'x'} 480 VGA):`, MARGIN_X, y + 3);
       doc.setDrawColor(15, 23, 42);
       doc.setLineWidth(0.35);
       doc.line(MARGIN_X, y + 4.6, PAGE_W - MARGIN_X, y + 4.6);
@@ -782,19 +971,19 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   // =========================================================================
   if (config.includeAcademicSections && config.conclusionText.trim()) {
     ensureSpace(16);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(0, 0, 0);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(15, 23, 42);
     doc.text('CONCLUSION:', MARGIN_X, y + 3);
     doc.setDrawColor(15, 23, 42);
     doc.setLineWidth(0.3);
     doc.line(MARGIN_X, y + 4.5, PAGE_W - MARGIN_X, y + 4.5);
     y += 7;
 
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(SANS, 'normal');
     doc.setFontSize(9);
     doc.setTextColor(30, 41, 59);
-    const conclLines = doc.splitTextToSize(sanitizePdfText(config.conclusionText.trim()), CONTENT_W);
+    const conclLines = doc.splitTextToSize(cleanText(config.conclusionText.trim()), CONTENT_W);
     for (const line of conclLines) {
       ensureSpace(5);
       doc.text(line, MARGIN_X, y + 2.5);
@@ -811,7 +1000,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     doc.line(MARGIN_X, y + 10, MARGIN_X + 55, y + 10);
     doc.line(PAGE_W - MARGIN_X - 55, y + 10, PAGE_W - MARGIN_X, y + 10);
 
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(SANS, 'bold');
     doc.setFontSize(8.2);
     doc.setTextColor(30, 41, 59);
     doc.text('Student Signature', MARGIN_X + 27.5, y + 14.2, { align: 'center' });
@@ -820,10 +1009,10 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
   }
 
   // =========================================================================
-  // 8. FOOTER WITH PAGE NUMBERS ON EVERY PAGE
+  // 8. FOOTER WITH PAGE NUMBERS ON EVERY PAGE (Cohesive Sans Typography)
   // =========================================================================
   const totalPages = doc.getNumberOfPages();
-  const collegeFooter = sanitizePdfText(
+  const collegeFooter = cleanText(
     config.template === 'dypcet'
       ? 'D. Y. Patil College of Engineering & Technology, Kolhapur'
       : config.template === 'other'
@@ -833,22 +1022,22 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
 
   for (let p = 1; p <= totalPages; p++) {
     doc.setPage(p);
-    const fy = PAGE_H - 9;
+    const fy = PAGE_H - 8.5;
     doc.setDrawColor(203, 213, 225);
     doc.setLineWidth(0.25);
     doc.line(MARGIN_X, fy - 3.5, PAGE_W - MARGIN_X, fy - 3.5);
 
-    doc.setFont('courier', 'bold');
+    doc.setFont(SANS, 'bold');
     doc.setFontSize(7.5);
     doc.setTextColor(15, 23, 42);
     doc.text('CForge Developed by Maaz Patwekar', MARGIN_X, fy);
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.3);
+    doc.setFont(SANS, 'normal');
+    doc.setFontSize(7.4);
     doc.setTextColor(100, 116, 139);
     doc.text(collegeFooter, PAGE_W / 2, fy, { align: 'center' });
 
-    doc.setFont('courier', 'bold');
+    doc.setFont(SANS, 'bold');
     doc.setFontSize(7.5);
     doc.setTextColor(51, 65, 85);
     doc.text(`Page ${p} of ${totalPages}`, PAGE_W - MARGIN_X, fy, { align: 'right' });
@@ -876,25 +1065,23 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
 
   const headerHtml =
     config.template === 'dypcet'
-      ? `<div class="dyp-official">
+      ? config.headerImageDataUrl
+        ? `<div class="letterhead-wrap"><img src="${config.headerImageDataUrl}" alt="D Y Patil College of Engineering &amp; Technology, Kasaba Bawada, Kolhapur" class="dyp-full-banner" /></div>`
+        : `<div class="dyp-official">
           <div class="dyp-top">
-            ${
-              config.headerImageDataUrl
-                ? `<img src="${config.headerImageDataUrl}" alt="D Y Patil College of Engineering &amp; Technology, Kasaba Bawada, Kolhapur" class="dyp-lockup-img" />`
-                : `<div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
-                   <div class="dyp-vbar"></div>
-                   <div class="dyp-shield">DYP</div>
-                   <div class="dyp-title">
-                     <div class="dyp-name">D Y PATIL</div>
-                     <div class="dyp-college">COLLEGE <span class="dyp-of">Of</span></div>
-                     <div class="dyp-eng">ENGINEERING &amp; TECHNOLOGY</div>
-                     <div class="dyp-auto">(AN EMPOWERED AUTONOMOUS INSTITUTE)</div>
-                     <div class="dyp-loc">KASABA BAWADA, KOLHAPUR</div>
-                   </div>`
-            }
+            <div class="dyp-accred">Accredited by NAAC<br/>NBA Accredited Programs</div>
+            <div class="dyp-vbar"></div>
+            <div class="dyp-shield">DYP</div>
+            <div class="dyp-title">
+              <div class="dyp-name">D Y PATIL</div>
+              <div class="dyp-college">COLLEGE <span class="dyp-of">Of</span></div>
+              <div class="dyp-eng">ENGINEERING &amp; TECHNOLOGY</div>
+              <div class="dyp-auto">(AN EMPOWERED AUTONOMOUS INSTITUTE)</div>
+              <div class="dyp-loc">KASABA BAWADA, KOLHAPUR</div>
+            </div>
           </div>
           <div class="dyp-meta">
-            <div>Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University, Kolhapur.</div>
+            <div>Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University Kolhapur.</div>
             <div>Address: <strong>Kasaba Bawada, Kolhapur-416006</strong> &nbsp;|&nbsp; Phone: <strong>0231-2601431/33</strong></div>
             <div>Email: info.dypcet@dypgroup.edu.in &nbsp;|&nbsp; Website: coek.dypgroup.edu.in</div>
           </div>
@@ -943,13 +1130,17 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
 <head>
   <meta charset="UTF-8" />
   <title>${esc(config.studentName)} - ${esc(config.filename)} | CForge Lab Report</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 24px; background: #e2e8f0; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; font-size: 12px; line-height: 1.45; }
+    body { margin: 0; padding: 24px; background: #e2e8f0; color: #0f172a; font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; font-size: 12px; line-height: 1.45; }
     .sheet { max-width: 210mm; margin: 0 auto; background: #fff; padding: 14mm; box-shadow: 0 10px 30px rgba(0,0,0,0.18); }
     .letterhead-wrap { margin-bottom: 10px; text-align: center; }
     .letterhead-wrap.with-rule { border-bottom: 2px solid #0f172a; padding-bottom: 8px; }
     .letterhead-img { display: block; width: 100%; max-height: 170px; object-fit: contain; margin: 0 auto; }
+    .dyp-full-banner { display: block; width: 100%; height: auto; margin: 0 auto; }
     .dyp-official { border-bottom: 2.5px solid #0B2C5F; padding-bottom: 10px; margin-bottom: 12px; }
     .dyp-top { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
     .dyp-lockup-img { display: block; width: 76%; max-width: 530px; height: auto; }
@@ -969,22 +1160,22 @@ export function buildStandaloneHtmlReport(config: LabReportExportConfig): string
     .header.center { text-align: center; }
     .big { font-size: 20px; font-weight: 900; letter-spacing: 0.5px; line-height: 1.1; }
     .sub { font-size: 10px; font-weight: 700; color: #475569; margin-top: 2px; }
-    .meta-box { border: 1px solid #0f172a; background: #f8fafc; padding: 10px 12px; margin-bottom: 14px; font-size: 11px; }
+    .meta-box { border: 1px solid #0f172a; background: #f8fafc; padding: 10px 12px; margin-bottom: 14px; font-size: 11px; border-radius: 3px; }
     .meta-box.single { display: flex; justify-content: space-between; align-items: center; }
     .meta-box.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 12px; }
     .meta-box .span2 { grid-column: span 2; }
     .u { text-decoration: underline; font-weight: 700; }
     .sec-title { font-weight: 800; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; border-bottom: 1px solid #0f172a; padding-bottom: 3px; margin: 14px 0 8px; display: flex; justify-content: space-between; }
-    .code-box { border: 1px solid #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: ${config.codeFontSize + 1.5}px; line-height: 1.45; }
+    .code-box { border: 1px solid #94a3b8; font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: ${config.codeFontSize + 1.5}px; line-height: 1.5; }
     .code-line { display: flex; border-bottom: 1px solid #f1f5f9; }
     .code-line .ln { width: 38px; padding: 1px 8px 1px 4px; text-align: right; color: #94a3b8; background: #f8fafc; border-right: 1px solid #e2e8f0; user-select: none; flex-shrink: 0; }
     .code-line .src { padding: 1px 8px; white-space: pre-wrap; word-break: break-word; flex: 1; }
-    .out-box { border: 1px solid #0f172a; padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-word; background: ${config.outputTheme === 'dark' ? '#0f172a' : '#f8fafc'}; color: ${config.outputTheme === 'dark' ? '#4ade80' : '#0f172a'}; }
+    .out-box { border: 1px solid #0f172a; border-radius: 3px; padding: 10px 12px; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-word; background: ${config.outputTheme === 'dark' ? '#0f172a' : '#f8fafc'}; color: ${config.outputTheme === 'dark' ? '#4ade80' : '#0f172a'}; }
     .gfx-wrap { text-align: center; margin: 10px 0; }
     .gfx-wrap img { max-width: 100%; width: 480px; border: 1px solid #0f172a; }
     .sigs { display: flex; justify-content: space-between; margin-top: 36px; padding-top: 10px; }
     .sig { width: 180px; border-top: 1px solid #334155; text-align: center; padding-top: 5px; font-weight: 700; font-size: 11px; }
-    .footer { margin-top: 24px; padding-top: 8px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 9.5px; color: #475569; font-family: monospace; }
+    .footer { margin-top: 24px; padding-top: 8px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 9.5px; color: #475569; font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     @media print {
       @page { size: A4 portrait; margin: 12mm; }
       body { background: #fff; padding: 0; }

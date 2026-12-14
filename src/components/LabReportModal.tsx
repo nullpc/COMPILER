@@ -22,6 +22,7 @@ import {
   CollegeTemplate,
   LabReportExportConfig,
   LoadedHeaderImage,
+  LoadedPdfFonts,
   PdfCodeFontSize,
   PdfCodeStyle,
   PdfOutputTheme,
@@ -29,7 +30,8 @@ import {
   buildStandaloneHtmlReport,
   generateNativeLabReportPdf,
   getDypcetHeaderUrl,
-  loadImageAsDataUrl
+  loadImageAsDataUrl,
+  loadPdfFonts
 } from '../services/pdfExportService';
 
 interface LabReportModalProps {
@@ -64,6 +66,27 @@ export const DYPCET_BRANCHES = [
   ...DYPCET_PG_BRANCHES
 ] as const;
 
+export const CLASS_YEAR_OPTIONS = [
+  'Class / Year',
+  'FY - First Year',
+  'SY - Second Year',
+  'TY - Third Year',
+  'Final Year (B.Tech)',
+  'Fifth Year (B.Arch)',
+  'M.Tech FY - First Year',
+  'M.Tech SY - Second Year'
+] as const;
+
+export const ACADEMIC_YEAR_OPTIONS = [
+  'Academic Year',
+  '2024-25',
+  '2025-26',
+  '2026-27',
+  '2027-28',
+  '2028-29',
+  '2029-30'
+] as const;
+
 export function LabReportModal({
   isOpen,
   onClose,
@@ -85,8 +108,8 @@ export function LabReportModal({
 
   const [otherCollegeName, setOtherCollegeName] = useState(() => {
     try {
-      const saved = localStorage.getItem('turboc_other_college_name');
-      if (saved && saved !== 'Government College of Engineering') return saved;
+      const saved = localStorage.getItem('turboc_other_college_name_v2');
+      if (saved && saved.trim()) return saved;
     } catch {}
     return 'College Name';
   });
@@ -144,9 +167,18 @@ export function LabReportModal({
   const [conclusionText, setConclusionText] = useState('');
   const [includeSignatureBlock, setIncludeSignatureBlock] = useState(false);
 
-  // Official DYPCET letterhead + optional custom uploaded college letterhead
+  // Custom input mode toggles for Class / Year & Academic Year dropdowns
+  const [isCustomClass, setIsCustomClass] = useState(
+    () => !(CLASS_YEAR_OPTIONS as readonly string[]).includes(yearClass)
+  );
+  const [isCustomAcademicYear, setIsCustomAcademicYear] = useState(
+    () => !(ACADEMIC_YEAR_OPTIONS as readonly string[]).includes(academicYear)
+  );
+
+  // Official DYPCET letterhead + optional custom uploaded college letterhead + embedded PDF fonts
   const dypcetHeaderUrl = useMemo(() => getDypcetHeaderUrl(), []);
   const [dypcetHeaderData, setDypcetHeaderData] = useState<LoadedHeaderImage | null>(null);
+  const [pdfFonts, setPdfFonts] = useState<LoadedPdfFonts | null>(null);
   const [customHeaderData, setCustomHeaderData] = useState<LoadedHeaderImage | null>(() => {
     try {
       const saved = localStorage.getItem('turboc_custom_header_img');
@@ -166,6 +198,9 @@ export function LabReportModal({
     let active = true;
     loadImageAsDataUrl(dypcetHeaderUrl).then((res) => {
       if (active && res) setDypcetHeaderData(res);
+    });
+    loadPdfFonts().then((fonts) => {
+      if (active && fonts) setPdfFonts(fonts);
     });
     return () => {
       active = false;
@@ -215,7 +250,7 @@ export function LabReportModal({
   const handleSaveOtherCollegeMeta = (name: string) => {
     setOtherCollegeName(name);
     try {
-      localStorage.setItem('turboc_other_college_name', name);
+      localStorage.setItem('turboc_other_college_name_v2', name);
     } catch {}
   };
 
@@ -245,7 +280,10 @@ export function LabReportModal({
       ? outputLogs.join('\n')
       : 'CForge Runtime Engine\nProcess completed with Exit Code: 0 (Normal Termination)';
 
-  const buildConfig = (resolvedHeader?: LoadedHeaderImage | null): LabReportExportConfig => {
+  const buildConfig = (
+    resolvedHeader?: LoadedHeaderImage | null,
+    resolvedFonts?: LoadedPdfFonts | null
+  ): LabReportExportConfig => {
     const activeHeader =
       resolvedHeader !== undefined
         ? resolvedHeader
@@ -280,7 +318,8 @@ export function LabReportModal({
       codeStyle,
       outputTheme,
       headerImageDataUrl: activeHeader?.dataUrl ?? null,
-      headerImageAspect: activeHeader?.aspect
+      headerImageAspect: activeHeader?.aspect,
+      pdfFonts: resolvedFonts !== undefined ? resolvedFonts : pdfFonts
     };
   };
 
@@ -289,21 +328,28 @@ export function LabReportModal({
     setTimeout(() => setExportFeedback(null), 3500);
   };
 
-  // Native Vector PDF download (instant, zero html2canvas crashes, infinite code length!)
+  // Native Vector PDF download (instant, zero html2canvas crashes, embedded JetBrains Mono + Liberation Sans!)
   const handleDownloadPdf = async () => {
     setIsGeneratingPdf(true);
     try {
-      // Allow spinner frame to paint and guarantee official DYPCET banner is loaded
-      let activeHeader: LoadedHeaderImage | null = null;
-      if (template === 'dypcet') {
-        activeHeader = dypcetHeaderData || (await loadImageAsDataUrl(dypcetHeaderUrl));
-        if (activeHeader && !dypcetHeaderData) setDypcetHeaderData(activeHeader);
-      } else if (template === 'other') {
-        activeHeader = customHeaderData;
+      // Ensure official DYPCET banner and crisp embedded TrueType fonts are loaded in parallel
+      const [activeHeader, activeFonts] = await Promise.all([
+        template === 'dypcet'
+          ? dypcetHeaderData
+            ? Promise.resolve(dypcetHeaderData)
+            : loadImageAsDataUrl(dypcetHeaderUrl)
+          : Promise.resolve(template === 'other' ? customHeaderData : null),
+        pdfFonts ? Promise.resolve(pdfFonts) : loadPdfFonts()
+      ]);
+      if (template === 'dypcet' && activeHeader && !dypcetHeaderData) {
+        setDypcetHeaderData(activeHeader);
+      }
+      if (activeFonts && !pdfFonts) {
+        setPdfFonts(activeFonts);
       }
       await new Promise((r) => setTimeout(r, 30));
 
-      const config = buildConfig(activeHeader);
+      const config = buildConfig(activeHeader, activeFonts);
       const doc = generateNativeLabReportPdf(config);
       const totalPages = doc.getNumberOfPages();
       const finalFileName = buildReportFileName(config, 'pdf');
@@ -515,7 +561,7 @@ export function LabReportModal({
             <div className="p-2.5 bg-neutral-900/80 border border-neutral-800 rounded-xl space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-[11px] text-neutral-300 font-semibold">
-                  College / Institute Name (or upload your college letterhead image)
+                  College Name
                 </label>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -528,10 +574,10 @@ export function LabReportModal({
                   <button
                     type="button"
                     onClick={() => headerFileInputRef.current?.click()}
-                    className="px-2.5 py-1 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="px-2.5 py-1 bg-neutral-800/90 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 hover:text-white rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
-                    <ImagePlus size={12} />
-                    <span>{customHeaderData ? 'Change Header Image' : 'Upload Header Image'}</span>
+                    <ImagePlus size={12} className="text-neutral-400" />
+                    <span>{customHeaderData ? 'Change Header Image' : 'Header Image (Optional)'}</span>
                   </button>
                   {customHeaderData && (
                     <button
@@ -549,7 +595,7 @@ export function LabReportModal({
               <input
                 type="text"
                 value={otherCollegeName}
-                placeholder="Enter your college or institute name"
+                placeholder="College Name"
                 onChange={(e) => handleSaveOtherCollegeMeta(e.target.value)}
                 className="w-full px-2.5 py-1.5 bg-neutral-950 border border-neutral-700 rounded-lg text-white font-medium focus:outline-none focus:border-blue-400 text-xs"
               />
@@ -600,25 +646,113 @@ export function LabReportModal({
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-neutral-400">Class / Year</label>
-                <input
-                  type="text"
-                  value={yearClass}
-                  onChange={(e) =>
-                    handleSaveStudentMeta(studentName, rollNo, department, e.target.value, academicYear)
-                  }
-                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium"
-                />
+                {isCustomClass ? (
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={yearClass}
+                      placeholder="e.g. SY B.Tech"
+                      onChange={(e) =>
+                        handleSaveStudentMeta(studentName, rollNo, department, e.target.value, academicYear)
+                      }
+                      className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCustomClass(false);
+                        if (!(CLASS_YEAR_OPTIONS as readonly string[]).includes(yearClass)) {
+                          handleSaveStudentMeta(studentName, rollNo, department, CLASS_YEAR_OPTIONS[0], academicYear);
+                        }
+                      }}
+                      title="Switch back to dropdown options"
+                      className="px-2 py-1.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 rounded-lg text-neutral-300 text-[10px] shrink-0 cursor-pointer"
+                    >
+                      List
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    value={
+                      (CLASS_YEAR_OPTIONS as readonly string[]).includes(yearClass)
+                        ? yearClass
+                        : CLASS_YEAR_OPTIONS[0]
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setIsCustomClass(true);
+                        if (yearClass === 'Class / Year') {
+                          handleSaveStudentMeta(studentName, rollNo, department, '', academicYear);
+                        }
+                      } else {
+                        handleSaveStudentMeta(studentName, rollNo, department, e.target.value, academicYear);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium text-[11px]"
+                  >
+                    {CLASS_YEAR_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                    <option value="__custom__">Other (Custom)...</option>
+                  </select>
+                )}
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-neutral-400">Academic Year</label>
-                <input
-                  type="text"
-                  value={academicYear}
-                  onChange={(e) =>
-                    handleSaveStudentMeta(studentName, rollNo, department, yearClass, e.target.value)
-                  }
-                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium"
-                />
+                {isCustomAcademicYear ? (
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={academicYear}
+                      placeholder="e.g. 2026-27"
+                      onChange={(e) =>
+                        handleSaveStudentMeta(studentName, rollNo, department, yearClass, e.target.value)
+                      }
+                      className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCustomAcademicYear(false);
+                        if (!(ACADEMIC_YEAR_OPTIONS as readonly string[]).includes(academicYear)) {
+                          handleSaveStudentMeta(studentName, rollNo, department, yearClass, ACADEMIC_YEAR_OPTIONS[0]);
+                        }
+                      }}
+                      title="Switch back to dropdown options"
+                      className="px-2 py-1.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 rounded-lg text-neutral-300 text-[10px] shrink-0 cursor-pointer"
+                    >
+                      List
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    value={
+                      (ACADEMIC_YEAR_OPTIONS as readonly string[]).includes(academicYear)
+                        ? academicYear
+                        : ACADEMIC_YEAR_OPTIONS[0]
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setIsCustomAcademicYear(true);
+                        if (academicYear === 'Academic Year') {
+                          handleSaveStudentMeta(studentName, rollNo, department, yearClass, '');
+                        }
+                      } else {
+                        handleSaveStudentMeta(studentName, rollNo, department, yearClass, e.target.value);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium text-[11px]"
+                  >
+                    {ACADEMIC_YEAR_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                    <option value="__custom__">Other (Custom)...</option>
+                  </select>
+                )}
               </div>
               <div className="space-y-1 col-span-2 sm:col-span-1">
                 <label className="text-[11px] text-neutral-400">Branch / Department</label>
@@ -848,34 +982,14 @@ export function LabReportModal({
             style={{ backgroundColor: '#ffffff', color: '#000000' }}
             className="bg-white text-black w-full max-w-[210mm] p-6 sm:p-10 shadow-[0_10px_35px_rgba(0,0,0,0.6)] border border-neutral-300 print-sheet font-sans text-xs leading-normal rounded-xs mb-4"
           >
-            {/* Header 1: Official DYPCET Letterhead (Exact Brand Logo Lockup + Crisp Vector Contact Details) */}
+            {/* Header 1: Official Ultra-HD DYPCET Full Letterhead Banner */}
             {template === 'dypcet' ? (
-              <div className="border-b-[2.5px] border-[#0B2C5F] pb-2.5 select-none">
-                <div className="flex justify-end">
-                  <img
-                    src={dypcetHeaderData?.dataUrl || dypcetHeaderUrl}
-                    alt="D Y Patil College of Engineering & Technology (An Empowered Autonomous Institute), Kasaba Bawada, Kolhapur"
-                    className="w-[82%] sm:w-[76%] max-w-[530px] h-auto block"
-                  />
-                </div>
-
-                <div className="mt-2.5 text-right text-[9.5px] sm:text-[10px] text-neutral-800 space-y-0.5 leading-snug">
-                  <div>
-                    Approved by AICTE, New Delhi, Recognized by Govt. of Maharashtra &amp; Affiliated to Shivaji University, Kolhapur.
-                  </div>
-                  <div>
-                    <span>Address: </span>
-                    <strong className="font-bold text-black">Kasaba Bawada, Kolhapur-416006</strong>
-                    <span className="mx-1.5 text-neutral-500">|</span>
-                    <span>Phone: </span>
-                    <strong className="font-bold text-black">0231-2601431/33</strong>
-                  </div>
-                  <div>
-                    <span>Email: info.dypcet@dypgroup.edu.in</span>
-                    <span className="mx-1.5 text-neutral-500">|</span>
-                    <span>Website: coek.dypgroup.edu.in</span>
-                  </div>
-                </div>
+              <div className="select-none">
+                <img
+                  src={dypcetHeaderData?.dataUrl || dypcetHeaderUrl}
+                  alt="D Y Patil College of Engineering & Technology (An Empowered Autonomous Institute), Kasaba Bawada, Kolhapur"
+                  className="w-full h-auto block"
+                />
               </div>
             ) : template === 'other' ? (
               customHeaderData ? (
@@ -1127,10 +1241,10 @@ export function LabReportModal({
               onClick={handleDownloadPdf}
               disabled={isGeneratingPdf}
               className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-50 text-neutral-950 font-bold rounded-lg text-xs flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40 transition-colors"
-              title="Download crisp multi-page native vector PDF"
+              title="Download PDF"
             >
               <Download size={15} />
-              <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download Vector PDF'}</span>
+              <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download PDF'}</span>
             </button>
           </div>
         </div>

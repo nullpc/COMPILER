@@ -153,10 +153,13 @@ int main() {
 
             <button
               onClick={() => onLaunchCompiler()}
-              className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-neutral-950 rounded-xl text-xs font-bold transition-all transform active:scale-95 cursor-pointer shadow-lg shadow-emerald-950/40"
+              className="flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 bg-emerald-600 hover:bg-emerald-500 text-neutral-950 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition-all transform active:scale-95 cursor-pointer shadow-lg shadow-emerald-950/40 whitespace-nowrap shrink-0"
             >
-              <Play size={15} fill="currentColor" />
-              <span>Launch Compiler (F9)</span>
+              <Play size={13} className="sm:w-[15px] sm:h-[15px] shrink-0" fill="currentColor" />
+              <span>
+                <span className="sm:hidden">Launch IDE</span>
+                <span className="hidden sm:inline">Launch Compiler (F9)</span>
+              </span>
             </button>
           </div>
         </div>
