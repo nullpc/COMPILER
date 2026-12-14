@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { 
   Play, 
   FileText, 
@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { SAMPLE_PROGRAMS } from '../data/samplePrograms';
 import { SampleProgram } from '../types/compiler';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface CompilerPortalPageProps {
   onLaunchCompiler: (initialSample?: SampleProgram) => void;
@@ -41,6 +42,14 @@ export function CompilerPortalPage({
 }: CompilerPortalPageProps) {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<'features' | 'practicals' | 'guide' | 'viva'>('features');
+  const tabsSectionRef = useRef<HTMLElement | null>(null);
+
+  const handleNavTabSelect = (tab: 'features' | 'practicals' | 'guide' | 'viva') => {
+    setActiveTab(tab);
+    requestAnimationFrame(() => {
+      tabsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
 
   // Mini live demo state
   const [demoCode, setDemoCode] = useState<string>(
@@ -107,7 +116,7 @@ int main() {
           {/* Center Navigation Links */}
           <nav className="hidden lg:flex items-center gap-1 bg-neutral-900/80 p-1 border border-neutral-800 rounded-xl text-xs">
             <button
-              onClick={() => setActiveTab('features')}
+              onClick={() => handleNavTabSelect('features')}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                 activeTab === 'features' ? 'bg-blue-600 text-white font-semibold' : 'text-neutral-400 hover:text-white'
               }`}
@@ -115,7 +124,7 @@ int main() {
               Key Features
             </button>
             <button
-              onClick={() => setActiveTab('practicals')}
+              onClick={() => handleNavTabSelect('practicals')}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                 activeTab === 'practicals' ? 'bg-blue-600 text-white font-semibold' : 'text-neutral-400 hover:text-white'
               }`}
@@ -123,7 +132,7 @@ int main() {
               Lab Practicals
             </button>
             <button
-              onClick={() => setActiveTab('guide')}
+              onClick={() => handleNavTabSelect('guide')}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                 activeTab === 'guide' ? 'bg-blue-600 text-white font-semibold' : 'text-neutral-400 hover:text-white'
               }`}
@@ -131,7 +140,7 @@ int main() {
               Turbo C vs Modern C
             </button>
             <button
-              onClick={() => setActiveTab('viva')}
+              onClick={() => handleNavTabSelect('viva')}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                 activeTab === 'viva' ? 'bg-blue-600 text-white font-semibold' : 'text-neutral-400 hover:text-white'
               }`}
@@ -142,6 +151,8 @@ int main() {
 
           {/* Action Buttons */}
           <div className="flex items-center gap-2">
+            <PWAInstallButton />
+
             <button
               onClick={onOpenLabReport}
               className="hidden sm:flex items-center gap-1.5 px-3 py-2 bg-neutral-900 hover:bg-neutral-800 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-semibold transition-all cursor-pointer shadow-sm"
@@ -322,7 +333,7 @@ int main() {
       </section>
 
       {/* Interactive Tabs Section */}
-      <section className="max-w-[1580px] mx-auto px-4 sm:px-6 xl:px-10 py-12 flex-1 w-full space-y-12">
+      <section ref={tabsSectionRef} className="scroll-mt-20 max-w-[1580px] mx-auto px-4 sm:px-6 xl:px-10 py-12 flex-1 w-full space-y-12">
         
         {/* Navigation Tabs Bar */}
         <div className="flex border-b border-neutral-800 overflow-x-auto gap-4 text-sm font-semibold">

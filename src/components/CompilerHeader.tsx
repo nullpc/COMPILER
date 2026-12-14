@@ -8,14 +8,16 @@ import {
   HelpCircle, 
   Download, 
   Upload, 
-  Monitor,
-  Sparkles,
   Printer,
   Home,
-  ArrowLeft,
-  FilePlus
+  FilePlus,
+  Share2,
+  Bug,
+  GraduationCap,
+  Cpu
 } from 'lucide-react';
-import { CompilerTheme } from '../types/compiler';
+import { CompilerTheme, ExecutionEngineMode } from '../types/compiler';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface CompilerHeaderProps {
   filename: string;
@@ -24,11 +26,18 @@ interface CompilerHeaderProps {
   theme: CompilerTheme;
   compilerName?: string;
   compilerSubtitle?: string;
+  engineMode?: ExecutionEngineMode;
+  gccAvailable?: boolean;
+  activeLabBadge?: string | null;
+  onEngineModeChange?: (mode: ExecutionEngineMode) => void;
   onThemeChange: (theme: CompilerTheme) => void;
   onRun: () => void;
   onCompile: () => void;
   onSave: () => void;
   onNewFile?: () => void;
+  onStartDebug?: () => void;
+  onOpenShare?: () => void;
+  onOpenLabMode?: () => void;
   onOpenSavedDrawer: () => void;
   onOpenExamples: () => void;
   onOpenPasteModal: () => void;
@@ -46,11 +55,18 @@ export function CompilerHeader({
   theme,
   compilerName = 'CForge',
   compilerSubtitle = 'Developed by Maaz Patwekar',
+  engineMode = 'browser',
+  gccAvailable = false,
+  activeLabBadge = null,
+  onEngineModeChange,
   onThemeChange,
   onRun,
   onCompile,
   onSave,
   onNewFile,
+  onStartDebug,
+  onOpenShare,
+  onOpenLabMode,
   onOpenSavedDrawer,
   onOpenExamples,
   onOpenPasteModal,
@@ -122,7 +138,7 @@ export function CompilerHeader({
         </div>
 
         {/* Action Controls & Modal Triggers */}
-        <div className="grid grid-cols-4 md:flex md:items-center gap-1.5 md:gap-2 w-full md:w-auto">
+        <div className="grid grid-cols-5 md:flex md:items-center gap-1 sm:gap-1.5 md:gap-2 w-full md:w-auto">
           {/* Theme switcher */}
           <div className="hidden xl:flex items-center gap-1 bg-neutral-900 p-1 border border-neutral-800 rounded-lg text-xs">
             <button
@@ -197,11 +213,12 @@ export function CompilerHeader({
           {/* Compile Button */}
           <button
             onClick={onCompile}
-            className="hidden md:flex items-center justify-center gap-1.5 px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-1.5 sm:px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap min-w-0"
             title="Compile & Syntax Check (Alt+F9)"
           >
-            <CheckCircle size={14} className="text-emerald-400 shrink-0" />
-            <span>Compile</span>
+            <CheckCircle size={13} className="text-emerald-400 shrink-0" />
+            <span className="sm:hidden">Check</span>
+            <span className="hidden sm:inline">Compile</span>
             <span className="hidden lg:inline">(Alt+F9)</span>
           </button>
 
@@ -219,8 +236,8 @@ export function CompilerHeader({
       </div>
 
       {/* Secondary Fast Utility Bar */}
-      <div className="bg-neutral-950 border-t border-neutral-800/80 px-3 sm:px-6 py-1.5 text-xs text-neutral-400">
-        <div className="max-w-[1580px] mx-auto flex items-center justify-between overflow-x-auto gap-4">
+      <div className="relative bg-neutral-950 border-t border-neutral-800/80 px-3 sm:px-6 py-1.5 text-xs text-neutral-400">
+        <div className="max-w-[1580px] mx-auto flex items-center justify-between overflow-x-auto no-scrollbar gap-4 pr-6 sm:pr-0">
           <div className="flex items-center gap-3 shrink-0">
             {onNewFile && (
               <>
@@ -264,20 +281,114 @@ export function CompilerHeader({
               className="hover:text-white transition-colors flex items-center gap-1 cursor-pointer"
             >
               <Download size={12} className="text-sky-400" />
-              <span>Download File</span>
+              <span>Download</span>
             </button>
+            {onStartDebug && (
+              <>
+                <span>·</span>
+                <button
+                  onClick={onStartDebug}
+                  className="hover:text-amber-300 text-amber-400 font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                  title="Step-by-step line debugger & variable/array/pointer visualizer"
+                >
+                  <Bug size={12} />
+                  <span>Step Debug</span>
+                </button>
+              </>
+            )}
+            {onOpenLabMode && (
+              <>
+                <span>·</span>
+                <button
+                  onClick={onOpenLabMode}
+                  className="hover:text-emerald-300 text-emerald-400 font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                  title="Lab Assignments & Faculty Auto-Grader Mode"
+                >
+                  <GraduationCap size={13} />
+                  <span>Lab Mode</span>
+                  {activeLabBadge && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-mono font-bold leading-none">
+                      {activeLabBadge}
+                    </span>
+                  )}
+                </button>
+              </>
+            )}
+            {onOpenShare && (
+              <>
+                <span>·</span>
+                <button
+                  onClick={onOpenShare}
+                  className="hover:text-sky-300 text-sky-400 font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                  title="Generate instant shareable link for this project"
+                >
+                  <Share2 size={12} />
+                  <span>Share Link</span>
+                </button>
+              </>
+            )}
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            {/* Engine Mode Toggle: Browser Engine (Default, Offline) vs Strict GCC/G++ */}
+            {onEngineModeChange && (
+              <div
+                className="flex items-center gap-0.5 bg-neutral-900 border border-neutral-800 rounded-md p-0.5 text-[10px] font-mono"
+                title={
+                  gccAvailable
+                    ? 'Switch between instant offline Browser Engine and native Linux GCC/G++'
+                    : 'Browser Engine active (Strict GCC/G++ requires backend server)'
+                }
+              >
+                <Cpu size={11} className="text-neutral-400 mx-1 shrink-0" />
+                <button
+                  type="button"
+                  onClick={() => onEngineModeChange('browser')}
+                  className={`px-1.5 py-0.5 rounded font-bold transition-colors cursor-pointer ${
+                    engineMode === 'browser'
+                      ? 'bg-emerald-600 text-neutral-950'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Browser
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEngineModeChange('gcc')}
+                  className={`px-1.5 py-0.5 rounded font-bold transition-colors cursor-pointer flex items-center gap-1 ${
+                    engineMode === 'gcc'
+                      ? 'bg-sky-500 text-neutral-950'
+                      : gccAvailable
+                      ? 'text-sky-300 hover:text-white'
+                      : 'text-neutral-500 hover:text-neutral-300'
+                  }`}
+                >
+                  <span>Strict GCC</span>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      gccAvailable ? 'bg-emerald-400' : 'bg-neutral-600'
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
+            <PWAInstallButton compact />
+
             <button
               onClick={onOpenShortcuts}
               className="hover:text-white transition-colors flex items-center gap-1 cursor-pointer text-neutral-400 font-mono text-[11px]"
             >
               <HelpCircle size={12} />
-              <span>Shortcuts & Help</span>
+              <span>Help</span>
             </button>
           </div>
         </div>
+        {/* Mobile right-edge fade scroll hint */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none md:hidden absolute top-0 right-0 bottom-0 w-10 bg-gradient-to-l from-neutral-950 via-neutral-950/80 to-transparent"
+        />
       </div>
     </header>
   );

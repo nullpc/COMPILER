@@ -1,15 +1,15 @@
-import React, { useRef, useState, useMemo } from 'react';
-import { CompilerTheme } from '../types/compiler';
-import { FileCode, Copy, Check, Type, Palette } from 'lucide-react';
+import React, { useRef, useState, useMemo, useEffect } from 'react';
+import { CompilerTheme, ProjectFile } from '../types/compiler';
+import { FileCode, Copy, Check, Type, Palette, Plus, X, Play } from 'lucide-react';
 
 export type EditorFontSize = 'small' | 'medium' | 'large';
 
 const FONT_SIZE_STORAGE_KEY = 'turboc_editor_font_size';
 
-const FONT_SIZE_MAP: Record<EditorFontSize, { textClass: string; lineClass: string; label: string }> = {
-  small: { textClass: 'text-xs', lineClass: 'leading-5', label: 'Small' },
-  medium: { textClass: 'text-sm', lineClass: 'leading-6', label: 'Medium' },
-  large: { textClass: 'text-base', lineClass: 'leading-7', label: 'Large' },
+const FONT_SIZE_MAP: Record<EditorFontSize, { textClass: string; lineClass: string; lineHeightPx: number; label: string }> = {
+  small: { textClass: 'text-xs', lineClass: 'leading-5', lineHeightPx: 20, label: 'Small' },
+  medium: { textClass: 'text-sm', lineClass: 'leading-6', lineHeightPx: 24, label: 'Medium' },
+  large: { textClass: 'text-base', lineClass: 'leading-7', lineHeightPx: 28, label: 'Large' },
 };
 
 interface CodeEditorProps {
@@ -22,6 +22,12 @@ interface CodeEditorProps {
   onCompile: () => void;
   onFileDrop: (file: File) => void;
   onThemeChange?: (newTheme: CompilerTheme) => void;
+  projectFiles?: ProjectFile[];
+  activeFileName?: string;
+  onSelectFile?: (name: string) => void;
+  onCreateFile?: (name: string) => void;
+  onDeleteFile?: (name: string) => void;
+  activeDebugLine?: number | null;
 }
 
 interface Token {
@@ -91,11 +97,18 @@ export function CodeEditor({
   onSave,
   onCompile,
   onFileDrop,
-  onThemeChange
+  onThemeChange,
+  projectFiles,
+  activeFileName,
+  onSelectFile,
+  onCreateFile,
+  onDeleteFile,
+  activeDebugLine
 }: CodeEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lineNumbersRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
+  const debugBandRef = useRef<HTMLDivElement>(null);
 
   // Font size setting (small, medium, large) persisted to localStorage
   const [fontSize, setFontSize] = useState<EditorFontSize>(() => {
@@ -118,11 +131,41 @@ export function CodeEditor({
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [isCopied, setIsCopied] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isAddingFile, setIsAddingFile] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [scrollTopPx, setScrollTopPx] = useState(0);
+
+  // Auto-scroll editor when activeDebugLine changes
+  useEffect(() => {
+    if (!activeDebugLine || !textareaRef.current) return;
+    const lineH = FONT_SIZE_MAP[fontSize].lineHeightPx;
+    const targetTop = Math.max(0, (activeDebugLine - 4) * lineH);
+    const viewH = textareaRef.current.clientHeight;
+    const curTop = textareaRef.current.scrollTop;
+    const lineY = (activeDebugLine - 1) * lineH + 12;
+    if (lineY < curTop + 20 || lineY > curTop + viewH - 40) {
+      textareaRef.current.scrollTop = targetTop;
+      setScrollTopPx(targetTop);
+      if (lineNumbersRef.current) lineNumbersRef.current.scrollTop = targetTop;
+      if (highlightRef.current) highlightRef.current.scrollTop = targetTop;
+    }
+  }, [activeDebugLine, fontSize]);
+
+  const handleCreateFileSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newFileName.trim().replace(/[^A-Za-z0-9_.-]/g, '');
+    if (!cleaned || !onCreateFile) return;
+    const withExt = /\.(c|cpp|cc|h|hpp)$/i.test(cleaned) ? cleaned : `${cleaned}.h`;
+    onCreateFile(withExt);
+    setNewFileName('');
+    setIsAddingFile(false);
+  };
 
   // Sync scroll between textarea, line numbers, and highlight backdrop
   const handleScroll = () => {
     if (textareaRef.current) {
       const { scrollTop, scrollLeft } = textareaRef.current;
+      setScrollTopPx(scrollTop);
       if (lineNumbersRef.current) {
         lineNumbersRef.current.scrollTop = scrollTop;
       }
@@ -266,14 +309,14 @@ export function CodeEditor({
       className={`relative flex flex-col h-full rounded-xl border overflow-hidden shadow-xl ${themeStyles.container}`}
     >
       {/* Editor Top Bar */}
-      <div className={`px-4 py-2 flex items-center justify-between text-xs select-none border-b border-inherit ${themeStyles.header}`}>
-        <div className="flex items-center gap-2">
-          <FileCode size={14} />
-          <span className="font-mono tracking-wider uppercase font-bold">{filename}</span>
-          <span className="text-[10px] opacity-75 font-mono">[{lines.length} lines]</span>
+      <div className={`px-2.5 sm:px-4 py-1.5 sm:py-2 flex flex-wrap items-center justify-between gap-1.5 text-xs select-none border-b border-inherit ${themeStyles.header}`}>
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <FileCode size={14} className="shrink-0" />
+          <span className="font-mono tracking-wider uppercase font-bold truncate">{filename}</span>
+          <span className="text-[10px] opacity-75 font-mono shrink-0">[{lines.length} lines]</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {/* Quick Theme Color Switcher */}
           {onThemeChange && (
             <div className="flex items-center gap-1 bg-black/25 px-1.5 py-0.5 rounded-lg border border-inherit/40 text-[11px]">
@@ -343,8 +386,115 @@ export function CodeEditor({
         </div>
       </div>
 
+      {/* Multi-File Project Tab Bar (.c / .cpp / .h) */}
+      {projectFiles && projectFiles.length > 0 && onSelectFile && (
+        <div className="flex items-center gap-1 px-2 py-1 bg-black/35 border-b border-inherit overflow-x-auto no-scrollbar shrink-0">
+          {projectFiles.map((file, idx) => {
+            const isActive = (activeFileName || filename) === file.name;
+            const isHeader = /\.(h|hpp)$/i.test(file.name);
+            return (
+              <div
+                key={file.name}
+                className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono transition-colors shrink-0 border ${
+                  isActive
+                    ? 'bg-sky-500/20 border-sky-400/50 text-white font-bold shadow-xs'
+                    : 'bg-black/20 border-transparent text-slate-300/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(file.name)}
+                  className="flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isHeader ? 'bg-purple-400' : idx === 0 ? 'bg-emerald-400' : 'bg-sky-400'
+                    }`}
+                  />
+                  <span>{file.name}</span>
+                </button>
+                {idx > 0 && onDeleteFile && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteFile(file.name);
+                    }}
+                    title={`Close ${file.name}`}
+                    className="opacity-60 hover:opacity-100 hover:text-rose-400 p-0.5 rounded cursor-pointer"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          {onCreateFile && (
+            isAddingFile ? (
+              <form onSubmit={handleCreateFileSubmit} className="flex items-center gap-1 shrink-0 ml-1">
+                <input
+                  type="text"
+                  autoFocus
+                  value={newFileName}
+                  onChange={(e) => setNewFileName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setIsAddingFile(false);
+                      setNewFileName('');
+                    }
+                  }}
+                  placeholder="myheader.h"
+                  className="w-28 px-2 py-0.5 text-[11px] font-mono rounded bg-slate-950 border border-sky-500/60 text-white focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold cursor-pointer"
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddingFile(false);
+                    setNewFileName('');
+                  }}
+                  className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X size={12} />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsAddingFile(true)}
+                title="Add custom .h header or .c/.cpp file"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono text-slate-300/80 hover:text-white hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
+              >
+                <Plus size={12} />
+                <span>Add .h / .c</span>
+              </button>
+            )
+          )}
+        </div>
+      )}
+
       {/* Editor Content Area */}
       <div className="relative flex-1 flex overflow-hidden">
+        {/* Active Debugger Line Highlight Band */}
+        {activeDebugLine && activeDebugLine >= 1 && (
+          <div
+            ref={debugBandRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute right-0 z-0 bg-amber-400/20 border-y border-amber-400/60 transition-all duration-150"
+            style={{
+              left: `${gutterPx}px`,
+              top: `${12 + (activeDebugLine - 1) * FONT_SIZE_MAP[fontSize].lineHeightPx - scrollTopPx}px`,
+              height: `${FONT_SIZE_MAP[fontSize].lineHeightPx}px`,
+            }}
+          />
+        )}
+
         {/* Line Numbers (Child 1) */}
         <div
           ref={lineNumbersRef}
@@ -352,9 +502,23 @@ export function CodeEditor({
           style={{ width: `${gutterPx}px` }}
           className={`py-3 px-2 text-right select-none overflow-hidden font-mono border-r shrink-0 ${FONT_SIZE_MAP[fontSize].textClass} ${FONT_SIZE_MAP[fontSize].lineClass} ${themeStyles.lineNums}`}
         >
-          {lines.map((_, i) => (
-            <div key={i}>{i + 1}</div>
-          ))}
+          {lines.map((_, i) => {
+            const lineNum = i + 1;
+            const isDebugActive = activeDebugLine === lineNum;
+            return (
+              <div
+                key={i}
+                className={
+                  isDebugActive
+                    ? 'bg-amber-400 text-slate-950 font-black rounded-sm px-1 -mx-1 flex items-center justify-end gap-0.5'
+                    : ''
+                }
+              >
+                {isDebugActive && <Play size={8} className="fill-current shrink-0" />}
+                <span>{lineNum}</span>
+              </div>
+            );
+          })}
         </div>
 
         {/* Textarea (Child 2 - Target of CSS selector) */}

@@ -40,13 +40,13 @@ export const BGI_COLORS: Record<number, string> = {
  */
 export function createCCharArray(size: number, initial?: string | number[]): any {
   const cap = Math.max(1, Math.min(Number(size) || 256, 100000));
-  const buf: (string | number)[] = new Array(cap).fill(0);
+  const buf: number[] = new Array(cap).fill(0);
 
   const loadFromString = (str: string) => {
     const s = String(str ?? '');
     const limit = Math.min(s.length, cap - 1);
     for (let i = 0; i < limit; i++) {
-      buf[i] = s[i];
+      buf[i] = s.charCodeAt(i) & 0xff;
     }
     buf[limit] = 0;
     for (let i = limit + 1; i < cap; i++) buf[i] = 0;
@@ -57,12 +57,12 @@ export function createCCharArray(size: number, initial?: string | number[]): any
   } else if (Array.isArray(initial)) {
     for (let i = 0; i < Math.min(initial.length, cap); i++) {
       const v: any = initial[i];
-      if (v === 0 || v === '\0' || v === '') {
+      if (v === 0 || v === '\0' || v === '' || v === null || v === undefined) {
         buf[i] = 0;
       } else if (typeof v === 'number') {
-        buf[i] = String.fromCharCode(v);
+        buf[i] = v & 0xff;
       } else {
-        buf[i] = String(v)[0] ?? 0;
+        buf[i] = String(v).charCodeAt(0) & 0xff;
       }
     }
   }
@@ -71,8 +71,8 @@ export function createCCharArray(size: number, initial?: string | number[]): any
     let out = '';
     for (let i = 0; i < buf.length; i++) {
       const c = buf[i];
-      if (c === 0 || c === '\0' || c === undefined || c === null || c === '') break;
-      out += typeof c === 'number' ? String.fromCharCode(c) : c;
+      if (c === 0 || c === undefined || c === null) break;
+      out += String.fromCharCode(c);
     }
     return out;
   };
@@ -108,7 +108,7 @@ export function createCCharArray(size: number, initial?: string | number[]): any
     },
     push_back(ch: string | number) {
       const cur = toJSString();
-      const c = typeof ch === 'number' ? String.fromCharCode(ch) : String(ch)[0] || '';
+      const c = typeof ch === 'number' ? String.fromCharCode(ch & 0xff) : String(ch)[0] || '';
       loadFromString(cur + c);
     },
     append(str: any) {
@@ -142,9 +142,9 @@ export function createCCharArray(size: number, initial?: string | number[]): any
           if (value === 0 || value === '\0' || value === '' || value === null || value === undefined) {
             buf[idx] = 0;
           } else if (typeof value === 'number') {
-            buf[idx] = value === 0 ? 0 : String.fromCharCode(value);
+            buf[idx] = value & 0xff;
           } else {
-            buf[idx] = String(value)[0] ?? 0;
+            buf[idx] = String(value).charCodeAt(0) & 0xff;
           }
         }
         return true;
@@ -160,6 +160,9 @@ export function createCCharArray(size: number, initial?: string | number[]): any
 export function cstrToString(val: any): string {
   if (val === null || val === undefined) return '';
   if (val.__isCCharArray) return val.__toString();
+  if (val.__isPtr && val.__arr && val.__arr.__isCCharArray) {
+    return val.__arr.__toString().slice(val.__offset || 0);
+  }
   if (Array.isArray(val)) {
     let s = '';
     for (const c of val) {
@@ -236,7 +239,8 @@ export function createArrPtr(arr: any, baseOffset = 0): any {
       off--;
       ptr.__offset = off;
       return ptr;
-    }
+    },
+    valueOf: () => off
   };
   return new Proxy(ptr, {
     get(target, prop) {
@@ -763,10 +767,11 @@ export interface RuntimeContextOptions {
  * Builds the complete sandbox runtime environment injected into compiled C/C++ code.
  */
 export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
-  const { logs, graphicsCommands, inputBuffer, maxTicks = 250000 } = opts;
+  const { logs, graphicsCommands, inputBuffer, maxTicks = 5000000 } = opts;
 
   let ticks = 0;
   let callDepth = 0;
+  let currentLine = 1;
   const MAX_DEPTH = 4000;
   let currentColor = '#FFFFFF';
   let currentBkColor = '#000000';
@@ -800,13 +805,30 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     }
   };
 
-  const stdin = new StdinReader(inputBuffer, (echo) => appendStdout(echo));
+  const appendInputEcho = (msg: string) => {
+    if (!msg) return;
+    logs.push({
+      type: 'input',
+      text: msg,
+      timestamp: Date.now()
+    });
+  };
+
+  const stdin = new StdinReader(inputBuffer, (echo) => appendInputEcho(echo));
 
   class ProgramExitSignal extends Error {
     code: number;
     constructor(code: number) {
       super(`Program exited with code ${code}`);
       this.code = code;
+    }
+  }
+
+  class NeedInputSignal extends Error {
+    prompt: string;
+    constructor(prompt: string) {
+      super(prompt);
+      this.prompt = prompt;
     }
   }
 
@@ -819,7 +841,7 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     if (spec.endsWith('c')) {
       const ch = stdin.readChar(spec.startsWith(' '));
       if (ch === null) return { ok: false, value: 0 };
-      return { ok: true, value: ch };
+      return { ok: true, value: ch.charCodeAt(0) };
     }
     const tok = stdin.readToken(varName, spec);
     if (tok === null) return { ok: false, value: 0 };
@@ -844,7 +866,10 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
   };
 
   const api: Record<string, any> = {
-    // Safety guards
+    // Safety guards & source line tracker
+    __ln(line: number) {
+      currentLine = line;
+    },
     __tick() {
       if (++ticks > maxTicks) {
         throw new Error(
@@ -875,14 +900,82 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     __pair: (first: any, second: any) => ({ first, second }),
     make_pair: (first: any, second: any) => ({ first, second }),
 
+    __toChar(v: any): string {
+      if (typeof v === 'number') return v === 0 ? '' : String.fromCharCode(v & 0xff);
+      const s = cstrToString(v);
+      return s.length > 0 ? s[0] : '';
+    },
+
+    __ptrWrap(val: any): any {
+      if (val && val.__isPtr) {
+        if (val.__arr !== undefined) return createArrPtr(val.__arr, val.__offset);
+        return val;
+      }
+      if (Array.isArray(val) || (val && val.__isCCharArray)) {
+        return createArrPtr(val, 0);
+      }
+      if (typeof val === 'string') {
+        return createArrPtr(createCCharArray(val.length + 1, val), 0);
+      }
+      return val;
+    },
+    __ptrAdd(p: any, d: any): any {
+      const delta = Math.trunc(Number(d) || 0);
+      if (p && p.__isPtr && typeof p.add === 'function') return p.add(delta);
+      if (Array.isArray(p) || (p && p.__isCCharArray)) return createArrPtr(p, delta);
+      if (typeof p === 'string') return p.slice(Math.max(0, delta));
+      return p + delta;
+    },
+    __ptrSub(p: any, q: any): any {
+      if (p && p.__isPtr && p.__arr !== undefined) {
+        if (q && q.__isPtr && q.__arr !== undefined) return p.__offset - q.__offset;
+        return p.add(-Math.trunc(Number(q) || 0));
+      }
+      if (Array.isArray(p) || (p && p.__isCCharArray)) {
+        if (q && q.__isPtr && q.__arr !== undefined) return -(q.__offset || 0);
+        return createArrPtr(p, -Math.trunc(Number(q) || 0));
+      }
+      return p - q;
+    },
+    __ptrInc(p: any, isPost: boolean): any {
+      if (p && p.__isPtr && typeof p.inc === 'function') {
+        if (isPost) {
+          const old = createArrPtr(p.__arr, p.__offset);
+          p.inc();
+          return old;
+        }
+        return p.inc();
+      }
+      return p;
+    },
+    __ptrDec(p: any, isPost: boolean): any {
+      if (p && p.__isPtr && typeof p.dec === 'function') {
+        if (isPost) {
+          const old = createArrPtr(p.__arr, p.__offset);
+          p.dec();
+          return old;
+        }
+        return p.dec();
+      }
+      return p;
+    },
+
     __deref(p: any) {
+      if (p === null || p === undefined || p === 0) {
+        throw new Error('Segmentation fault: null pointer dereference');
+      }
+      if (typeof p === 'function') return p;
       if (p && p.__isPtr) return p.get();
-      if (Array.isArray(p)) return p[0];
+      if (Array.isArray(p) || (p && p.__isCCharArray)) return p[0];
+      if (typeof p === 'string') return p.length > 0 ? p.charCodeAt(0) : 0;
       return p;
     },
     __setDeref(p: any, val: any) {
+      if (p === null || p === undefined || p === 0) {
+        throw new Error('Segmentation fault: null pointer dereference');
+      }
       if (p && p.__isPtr) return p.set(val);
-      if (Array.isArray(p)) {
+      if (Array.isArray(p) || (p && p.__isCCharArray)) {
         p[0] = val;
         return val;
       }
@@ -966,10 +1059,46 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
       const na = typeof a === 'string' && a.length === 1 ? a.charCodeAt(0) : Number(a);
       const nb = typeof b === 'string' && b.length === 1 ? b.charCodeAt(0) : Number(b);
       if (nb === 0) {
-        if (isInt) throw new Error('Runtime Error: Division by zero');
+        if (isInt) throw new Error('Division by zero');
         return na / nb;
       }
       return isInt ? Math.trunc(na / nb) : na / nb;
+    },
+
+    __cmod(a: any, b: any): number {
+      const na = Number(a);
+      const nb = Number(b);
+      if (nb === 0) {
+        throw new Error('Division by zero');
+      }
+      return Math.trunc(na) % Math.trunc(nb);
+    },
+
+    __mLen(obj: any): number {
+      if (obj === null || obj === undefined) return 0;
+      if (typeof obj.length === 'function') return obj.length();
+      if (typeof obj.size === 'function') return obj.size();
+      return typeof obj.length === 'number' ? obj.length : 0;
+    },
+    __mSize(obj: any): number {
+      if (obj === null || obj === undefined) return 0;
+      if (typeof obj.size === 'function') return obj.size();
+      if (typeof obj.length === 'function') return obj.length();
+      return typeof obj.length === 'number' ? obj.length : 0;
+    },
+    __mEmpty(obj: any): boolean {
+      if (obj === null || obj === undefined) return true;
+      if (typeof obj.empty === 'function') return Boolean(obj.empty());
+      return api.__mSize(obj) === 0;
+    },
+    __mFind(obj: any, ...args: any[]): any {
+      if (obj === null || obj === undefined) return -1;
+      if (typeof obj.find === 'function') return obj.find(...args);
+      if (typeof obj === 'string') return obj.indexOf(String(args[0] ?? ''), Number(args[1] ?? 0));
+      return -1;
+    },
+    __mCStr(obj: any): string {
+      return cstrToString(obj);
     },
 
     __charCode(v: any): number {
@@ -1071,19 +1200,38 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
       appendStdout(c);
       return c.charCodeAt(0) || 0;
     },
-    getchar() {
+    getchar(allowEof = false) {
       const ch = stdin.readChar(false);
-      return ch === null ? -1 : ch;
+      if (ch === null) {
+        if (!allowEof) {
+          throw new NeedInputSignal(stdin.pendingPrompt || 'Waiting for character input');
+        }
+        stdin.pendingPrompt = undefined;
+        return -1;
+      }
+      return ch.charCodeAt(0);
     },
-    gets(dest: any) {
+    gets(dest: any, allowEof = false) {
       const line = stdin.readLine('string');
-      if (line === null) return null;
+      if (line === null) {
+        if (!allowEof) {
+          throw new NeedInputSignal(stdin.pendingPrompt || 'Waiting for line input');
+        }
+        stdin.pendingPrompt = undefined;
+        return null;
+      }
       if (dest && dest.__isCCharArray) dest.__setString(line);
       return dest;
     },
-    fgets(dest: any, n: number, _stream?: any) {
+    fgets(dest: any, n: number, _stream?: any, allowEof = false) {
       const line = stdin.readLine('string');
-      if (line === null) return null;
+      if (line === null) {
+        if (!allowEof) {
+          throw new NeedInputSignal(stdin.pendingPrompt || 'Waiting for line input');
+        }
+        stdin.pendingPrompt = undefined;
+        return null;
+      }
       const sliced = line.slice(0, Math.max(0, (Number(n) || 256) - 1));
       if (dest && dest.__isCCharArray) dest.__setString(sliced);
       return dest;
@@ -1096,13 +1244,23 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     stderr: 'stderr',
 
     // Internal scanf / cin hooks
-    __scanf(fmt: string, targets: Array<{ name: string; isCstr?: boolean; get?: () => any; set: (v: any) => void }>) {
+    __scanf(
+      fmt: string,
+      targets: Array<{ name: string; isCstr?: boolean; get?: () => any; set: (v: any) => void }>,
+      allowEof = false
+    ) {
       const specs = fmt.match(/\s?%(?:\*|\d+)?(?:hh|ll|[hlL])?(?:\[[^\]]+\]|[diuoxXfFeEgGcsp])/g) || ['%d'];
       let matched = 0;
       for (let i = 0; i < targets.length; i++) {
         const spec = specs[i] || specs[specs.length - 1] || '%d';
         const res = parseScanfValue(spec, targets[i].name);
         if (!res.ok) {
+          if (!allowEof) {
+            throw new NeedInputSignal(
+              stdin.pendingPrompt || `Waiting for input: ${targets[i].name} (${spec.trim()})`
+            );
+          }
+          stdin.pendingPrompt = undefined;
           return matched === 0 ? -1 : matched;
         }
         const cur = targets[i].get ? targets[i].get!() : undefined;
@@ -1125,7 +1283,8 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
         const tok = spec.endsWith('c') ? localReader.readChar(spec.startsWith(' ')) : localReader.readToken(targets[i].name, spec);
         if (tok === null) break;
         let val: any = tok;
-        if (/[diu]/.test(spec)) val = parseInt(tok, 10) || 0;
+        if (spec.endsWith('c')) val = tok.charCodeAt(0);
+        else if (/[diu]/.test(spec)) val = parseInt(tok, 10) || 0;
         else if (/[fFeEgG]/.test(spec)) val = parseFloat(tok) || 0;
         const cur = targets[i].get ? targets[i].get!() : undefined;
         if (cur && cur.__isCCharArray) cur.__setString(String(val));
@@ -1171,22 +1330,29 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
       }
     },
 
-    __cin(targets: Array<{ name: string; hintType?: string; get?: () => any; set: (v: any) => void }>) {
+    __cin(
+      targets: Array<{ name: string; hintType?: string; get?: () => any; set: (v: any) => void }>,
+      allowEof = false
+    ) {
       let okAll = true;
       for (const t of targets) {
         const cur = t.get ? t.get() : undefined;
         const tok = stdin.readToken(t.name, 'cin');
         if (tok === null) {
+          if (!allowEof) {
+            throw new NeedInputSignal(stdin.pendingPrompt || `Waiting for input: ${t.name} (cin)`);
+          }
+          stdin.pendingPrompt = undefined;
           okAll = false;
           break;
         }
         if (cur && cur.__isCCharArray) {
           cur.__setString(tok);
+        } else if (t.hintType === 'char') {
+          t.set(tok.charCodeAt(0) || 0);
         } else if (typeof cur === 'number' || t.hintType === 'int' || t.hintType === 'float') {
           const n = Number(tok);
           t.set(Number.isNaN(n) ? tok : n);
-        } else if (t.hintType === 'char') {
-          t.set(tok[0] ?? 0);
         } else if (t.hintType === 'string') {
           t.set(tok);
         } else {
@@ -1198,9 +1364,19 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
       return okAll;
     },
 
-    __getline(_stream: any, target: { name: string; get?: () => any; set: (v: any) => void }) {
+    __getline(
+      _stream: any,
+      target: { name: string; get?: () => any; set: (v: any) => void },
+      allowEof = false
+    ) {
       const line = stdin.readLine(target.name);
-      if (line === null) return false;
+      if (line === null) {
+        if (!allowEof) {
+          throw new NeedInputSignal(stdin.pendingPrompt || `Waiting for line input: ${target.name}`);
+        }
+        stdin.pendingPrompt = undefined;
+        return false;
+      }
       const cur = target.get ? target.get() : undefined;
       if (cur && cur.__isCCharArray) cur.__setString(line);
       else target.set(line);
@@ -1333,7 +1509,7 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     },
     memset(dest: any, val: number, numBytes: number) {
       if (dest && dest.__isCCharArray) {
-        const ch = val === 0 ? 0 : String.fromCharCode(val & 0xff);
+        const ch = val & 0xff;
         for (let i = 0; i < Math.min(numBytes, dest.__capacity); i++) dest.__buf[i] = ch;
         return dest;
       }
@@ -1736,11 +1912,22 @@ export function createRuntimeEnvironment(opts: RuntimeContextOptions) {
     api,
     stdin,
     ProgramExitSignal,
+    NeedInputSignal,
     getState: () => ({
       ticks,
+      currentLine,
       exitTriggered,
       exitCode,
       pendingPrompt: stdin.pendingPrompt
     })
   };
+}
+
+let cachedApiKeys: string[] | null = null;
+export function getRuntimeApiKeys(): string[] {
+  if (!cachedApiKeys) {
+    const dummy = createRuntimeEnvironment({ logs: [], graphicsCommands: [], inputBuffer: [] });
+    cachedApiKeys = Object.keys(dummy.api);
+  }
+  return cachedApiKeys;
 }

@@ -1,8 +1,10 @@
-import { SavedProgram } from '../types/compiler';
+import { ProjectFile, SavedProgram } from '../types/compiler';
 
 const STORAGE_KEY = 'turboc_saved_programs_v3';
 const DRAFT_KEY = 'turboc_current_draft_v3';
 const FILENAME_KEY = 'turboc_current_filename_v3';
+const ACTIVE_ID_KEY = 'turboc_current_active_id_v3';
+const PROJECT_DRAFT_KEY = 'turboc_project_files_draft_v1';
 
 export const DEFAULT_PROGRAM: SavedProgram = {
   id: 'default-hello',
@@ -184,21 +186,97 @@ export const storageService = {
     });
   },
 
-  saveDraft(code: string, filename: string): void {
+  saveDraft(code: string, filename: string, activeProgramId: string | null = null): void {
     try {
       localStorage.setItem(DRAFT_KEY, code);
       localStorage.setItem(FILENAME_KEY, filename);
-    } catch (e) {
+      localStorage.setItem(ACTIVE_ID_KEY, activeProgramId ?? '');
+    } catch {
       // Ignore quota error for draft
     }
   },
 
-  loadDraft(): { code: string; filename: string } | null {
+  saveProjectDraft(
+    files: ProjectFile[],
+    activeFileName: string,
+    activeProgramId: string | null = null
+  ): void {
+    try {
+      const entry = files[0];
+      if (entry) {
+        this.saveDraft(entry.content, entry.name, activeProgramId);
+      }
+      localStorage.setItem(
+        PROJECT_DRAFT_KEY,
+        JSON.stringify({
+          files,
+          activeFileName,
+          activeProgramId,
+        })
+      );
+    } catch {
+      // Ignore quota error
+    }
+  },
+
+  loadProjectDraft(): {
+    files: ProjectFile[];
+    activeFileName: string;
+    activeProgramId: string | null;
+  } | null {
+    try {
+      const raw = localStorage.getItem(PROJECT_DRAFT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          files?: ProjectFile[];
+          activeFileName?: string;
+          activeProgramId?: string | null;
+        };
+        if (Array.isArray(parsed.files) && parsed.files.length > 0) {
+          const validFiles = parsed.files.filter(
+            (f) => f && typeof f.name === 'string' && typeof f.content === 'string'
+          );
+          if (validFiles.length > 0) {
+            const activeFileName =
+              typeof parsed.activeFileName === 'string' &&
+              validFiles.some((f) => f.name === parsed.activeFileName)
+                ? parsed.activeFileName
+                : validFiles[0].name;
+            return {
+              files: validFiles,
+              activeFileName,
+              activeProgramId: parsed.activeProgramId ?? null,
+            };
+          }
+        }
+      }
+      const single = this.loadDraft();
+      if (single) {
+        return {
+          files: [{ name: single.filename, content: single.code }],
+          activeFileName: single.filename,
+          activeProgramId: single.activeProgramId,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  loadDraft(): { code: string; filename: string; activeProgramId: string | null } | null {
     try {
       const code = localStorage.getItem(DRAFT_KEY);
       const filename = localStorage.getItem(FILENAME_KEY) || 'main.c';
       if (code) {
-        return { code, filename };
+        const storedId = localStorage.getItem(ACTIVE_ID_KEY);
+        let activeProgramId: string | null = null;
+        if (storedId !== null) {
+          activeProgramId = storedId.trim() ? storedId : null;
+        } else if (filename === DEFAULT_PROGRAM.filename && code === DEFAULT_PROGRAM.code) {
+          activeProgramId = DEFAULT_PROGRAM.id;
+        }
+        return { code, filename, activeProgramId };
       }
       return null;
     } catch {

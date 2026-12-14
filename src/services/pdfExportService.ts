@@ -13,7 +13,7 @@
  */
 
 import jsPDF from 'jspdf';
-import { GraphicsCommand } from '../types/compiler';
+import { GraphicsCommand, LabGradingReport } from '../types/compiler';
 import { renderBgiToDataUrl } from '../engine/bgiRenderer';
 
 export type CollegeTemplate = 'dypcet' | 'other' | 'none';
@@ -52,6 +52,8 @@ export interface LabReportExportConfig {
   headerImageAspect?: number;
   // Optional embedded TrueType fonts (JetBrains Mono + Liberation Sans) for crisp modern PDF typography
   pdfFonts?: LoadedPdfFonts | null;
+  // Optional verified auto-grader result from Lab Assignment / Faculty Mode
+  labGradingReport?: LabGradingReport | null;
 }
 
 export interface LoadedHeaderImage {
@@ -443,13 +445,19 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
         ? `${config.otherCollegeName || 'Lab Report'}  ${BULLET}  ${config.filename}`
         : `CForge  ${BULLET}  ${config.filename}`
     );
+    const trimmedName = config.studentName.trim();
+    const trimmedRoll = config.rollNo.trim();
     const rightLabel = cleanText(
       config.template === 'none'
-        ? config.studentName
-        : `${config.studentName}${config.rollNo ? ` (${config.rollNo})` : ''}`
+        ? trimmedName
+        : trimmedName && trimmedRoll
+        ? `${trimmedName} (${trimmedRoll})`
+        : trimmedName || trimmedRoll
     );
     doc.text(leftLabel, MARGIN_X, 9.2);
-    doc.text(rightLabel, PAGE_W - MARGIN_X, 9.2, { align: 'right' });
+    if (rightLabel) {
+      doc.text(rightLabel, PAGE_W - MARGIN_X, 9.2, { align: 'right' });
+    }
     doc.setDrawColor(203, 213, 225);
     doc.setLineWidth(0.25);
     doc.line(MARGIN_X, 11.0, PAGE_W - MARGIN_X, 11.0);
@@ -633,7 +641,7 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     doc.setTextColor(51, 65, 85);
     doc.text('Student Name:', MARGIN_X + 3.2, y + 6.0);
     doc.setTextColor(15, 23, 42);
-    doc.text(cleanText(config.studentName || 'Student').toUpperCase(), MARGIN_X + 28, y + 6.0);
+    doc.text(cleanText(config.studentName.trim() ? config.studentName.trim().toUpperCase() : '-'), MARGIN_X + 28, y + 6.0);
 
     doc.setFont(SANS, 'normal');
     doc.setFontSize(8);
@@ -672,8 +680,8 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
     };
 
     // Row 1
-    drawField('Student Name:', (config.studentName || 'Student').toUpperCase(), col1, y + 5.4, 72);
-    drawField('Roll No. / PRN:', config.rollNo, col2, y + 5.4, 53, true);
+    drawField('Student Name:', config.studentName.trim() ? config.studentName.trim().toUpperCase() : '-', col1, y + 5.4, 72);
+    drawField('Roll No. / PRN:', config.rollNo.trim() || '-', col2, y + 5.4, 53, true);
     drawField('Class:', config.yearClass, col3, y + 5.4, 50);
 
     // Row 2
@@ -964,6 +972,66 @@ export function generateNativeLabReportPdf(config: LabReportExportConfig): jsPDF
       doc.addImage(dataUrl, 'PNG', imgX, y, imgW, imgH, undefined, 'FAST');
       y += imgH + 6;
     }
+  }
+
+  // =========================================================================
+  // 6B. LAB ASSIGNMENT AUTO-GRADER VERIFIED RESULT (When graded in Lab Mode)
+  // =========================================================================
+  if (config.labGradingReport) {
+    const gr = config.labGradingReport;
+    const allPassed = gr.passedCount === gr.totalCount && gr.totalCount > 0;
+    ensureSpace(26);
+
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(15, 23, 42);
+    doc.text('AUTO-GRADER VERIFICATION SUMMARY:', MARGIN_X, y + 3);
+    doc.setDrawColor(15, 23, 42);
+    doc.setLineWidth(0.35);
+    doc.line(MARGIN_X, y + 4.6, PAGE_W - MARGIN_X, y + 4.6);
+    y += 6.6;
+
+    const boxH = 16.5;
+    if (allPassed) {
+      doc.setFillColor(236, 253, 245);
+      doc.setDrawColor(16, 185, 129);
+    } else {
+      doc.setFillColor(255, 251, 235);
+      doc.setDrawColor(217, 119, 6);
+    }
+    doc.setLineWidth(0.4);
+    doc.roundedRect(MARGIN_X, y, CONTENT_W, boxH, 1.2, 1.2, 'FD');
+
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(9.5);
+    if (allPassed) doc.setTextColor(6, 95, 70);
+    else doc.setTextColor(146, 64, 14);
+    doc.text(
+      cleanText(
+        `Practical ${gr.practicalNo}: ${gr.title} — ${gr.passedCount}/${gr.totalCount} Test Cases Passed`
+      ),
+      MARGIN_X + 3.5,
+      y + 5.8
+    );
+
+    doc.setFont(MONO, 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(30, 41, 59);
+    doc.text(
+      cleanText(
+        `Visible: ${gr.visiblePassed}/${gr.visibleTotal}  |  Hidden: ${gr.hiddenPassed}/${gr.hiddenTotal}  |  Engine: ${
+          gr.engineUsed === 'gcc' ? 'Strict GCC/G++' : 'Browser Engine'
+        }`
+      ),
+      MARGIN_X + 3.5,
+      y + 10.6
+    );
+    doc.text(
+      cleanText(`Verification Code: ${gr.verificationCode}  |  Graded: ${gr.gradedAt}`),
+      MARGIN_X + 3.5,
+      y + 14.6
+    );
+    y += boxH + 5;
   }
 
   // =========================================================================

@@ -16,7 +16,7 @@ import {
   ImagePlus,
   Trash2
 } from 'lucide-react';
-import { GraphicsCommand } from '../types/compiler';
+import { GraphicsCommand, LabGradingReport } from '../types/compiler';
 import { renderBgiToDataUrl } from '../engine/bgiRenderer';
 import {
   CollegeTemplate,
@@ -41,6 +41,7 @@ interface LabReportModalProps {
   filename: string;
   outputLogs: string[];
   graphicsCommands?: GraphicsCommand[];
+  labGradingReport?: LabGradingReport | null;
 }
 
 export type { CollegeTemplate };
@@ -93,7 +94,8 @@ export function LabReportModal({
   code,
   filename,
   outputLogs,
-  graphicsCommands = []
+  graphicsCommands = [],
+  labGradingReport = null
 }: LabReportModalProps) {
   const [template, setTemplate] = useState<CollegeTemplate>(() => {
     try {
@@ -117,16 +119,16 @@ export function LabReportModal({
   const [studentName, setStudentName] = useState(() => {
     try {
       const saved = localStorage.getItem('turboc_student_name');
-      if (saved && saved !== 'Maaz Patwekar') return saved;
+      if (saved && saved !== 'Maaz Patwekar' && saved !== 'Student Name') return saved;
     } catch {}
-    return 'Student Name';
+    return '';
   });
   const [rollNo, setRollNo] = useState(() => {
     try {
       const saved = localStorage.getItem('turboc_student_roll');
-      if (saved && saved !== '23CSE101') return saved;
+      if (saved && saved !== '23CSE101' && saved !== 'Roll No') return saved;
     } catch {}
-    return 'Roll No';
+    return '';
   });
   const [department, setDepartment] = useState(() => {
     try {
@@ -307,11 +309,11 @@ export function LabReportModal({
       graphicsCommands,
       includeOutput,
       includeGraphics: includeGraphics && Boolean(graphicsPreviewUrl),
-      includeAcademicSections,
-      practicalNo,
+      includeAcademicSections: includeAcademicSections || Boolean(labGradingReport),
+      practicalNo: practicalNo || labGradingReport?.practicalNo || '',
       subjectName,
       dateStr,
-      aimText,
+      aimText: aimText || labGradingReport?.aim || '',
       conclusionText,
       includeSignatureBlock,
       codeFontSize,
@@ -319,7 +321,8 @@ export function LabReportModal({
       outputTheme,
       headerImageDataUrl: activeHeader?.dataUrl ?? null,
       headerImageAspect: activeHeader?.aspect,
-      pdfFonts: resolvedFonts !== undefined ? resolvedFonts : pdfFonts
+      pdfFonts: resolvedFonts !== undefined ? resolvedFonts : pdfFonts,
+      labGradingReport
     };
   };
 
@@ -614,10 +617,11 @@ export function LabReportModal({
               <input
                 type="text"
                 value={studentName}
+                placeholder="Student Name"
                 onChange={(e) =>
                   handleSaveStudentMeta(e.target.value, rollNo, department, yearClass, academicYear)
                 }
-                className="w-full sm:w-1/2 px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium"
+                className="w-full sm:w-1/2 px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white placeholder:text-neutral-500 font-medium"
               />
             </div>
           ) : (
@@ -627,10 +631,11 @@ export function LabReportModal({
                 <input
                   type="text"
                   value={studentName}
+                  placeholder="Student Name"
                   onChange={(e) =>
                     handleSaveStudentMeta(e.target.value, rollNo, department, yearClass, academicYear)
                   }
-                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium"
+                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white placeholder:text-neutral-500 font-medium"
                 />
               </div>
               <div className="space-y-1">
@@ -638,10 +643,11 @@ export function LabReportModal({
                 <input
                   type="text"
                   value={rollNo}
+                  placeholder="Roll No"
                   onChange={(e) =>
                     handleSaveStudentMeta(studentName, e.target.value, department, yearClass, academicYear)
                   }
-                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white font-medium font-mono"
+                  className="w-full px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 rounded-lg text-white placeholder:text-neutral-500 font-medium font-mono"
                 />
               </div>
               <div className="space-y-1">
@@ -965,8 +971,80 @@ export function LabReportModal({
           )}
         </div>
 
+        {/* Export Actions & Output Toggles (positioned above preview for instant access on long code) */}
+        <div className="w-full px-4 sm:px-5 py-3.5 bg-[#0a0c10] border-b-2 border-neutral-800 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-300 no-print shrink-0">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2 cursor-pointer text-neutral-200 font-medium select-none">
+              <input
+                type="checkbox"
+                checked={includeOutput}
+                onChange={(e) => setIncludeOutput(e.target.checked)}
+                className="accent-amber-400 rounded w-4 h-4 cursor-pointer"
+              />
+              <span>Include Output</span>
+            </label>
+
+            {graphicsPreviewUrl && (
+              <label className="flex items-center gap-2 cursor-pointer text-purple-300 font-medium select-none">
+                <input
+                  type="checkbox"
+                  checked={includeGraphics}
+                  onChange={(e) => setIncludeGraphics(e.target.checked)}
+                  className="accent-purple-400 rounded w-4 h-4 cursor-pointer"
+                />
+                <span>Include BGI Graphics</span>
+              </label>
+            )}
+
+            {exportFeedback && (
+              <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
+                <CheckCircle2 size={14} />
+                <span>{exportFeedback}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-lg text-xs font-medium cursor-pointer transition-colors"
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadHtml}
+              className="px-3.5 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
+              title="Download standalone styled HTML report"
+            >
+              <FileCode size={14} className="text-purple-400" />
+              <span>HTML</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleBrowserPrint}
+              className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+              title="Open browser print dialog"
+            >
+              <Printer size={14} />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isGeneratingPdf}
+              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-50 text-neutral-950 font-bold rounded-lg text-xs flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40 transition-colors"
+              title="Download PDF"
+            >
+              <Download size={15} />
+              <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download PDF'}</span>
+            </button>
+          </div>
+        </div>
+
         {/* Live A4 Document Preview Container */}
-        <div className="w-full p-4 sm:p-8 pb-10 bg-[#07090e] flex flex-col items-center justify-start border-b border-neutral-800/80 min-h-[420px] overflow-x-auto">
+        <div className="w-full p-4 sm:p-8 pb-10 bg-[#07090e] flex flex-col items-center justify-start min-h-[420px] overflow-x-auto">
           <div className="w-full max-w-[210mm] mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400 select-none px-1 no-print">
             <span className="font-semibold text-neutral-300 flex items-center gap-1.5">
               <FileCheck size={14} className="text-amber-400" />
@@ -1023,7 +1101,7 @@ export function LabReportModal({
               <div className="border border-black p-2.5 rounded-xs my-3 text-[11px] leading-relaxed bg-neutral-50 flex items-center justify-between">
                 <div>
                   <span className="font-bold">Student Name: </span>
-                  <span className="font-semibold underline uppercase text-xs">{studentName}</span>
+                  <span className="font-semibold underline uppercase text-xs">{studentName.trim() || '—'}</span>
                 </div>
                 <div className="text-[10px] font-mono text-neutral-500">Code Record</div>
               </div>
@@ -1032,11 +1110,11 @@ export function LabReportModal({
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5">
                   <div>
                     <span className="font-bold">Student Name: </span>
-                    <span className="font-semibold underline uppercase">{studentName}</span>
+                    <span className="font-semibold underline uppercase">{studentName.trim() || '—'}</span>
                   </div>
                   <div>
                     <span className="font-bold">Roll No. / PRN: </span>
-                    <span className="font-mono font-bold">{rollNo}</span>
+                    <span className="font-mono font-bold">{rollNo.trim() || '—'}</span>
                   </div>
                   <div>
                     <span className="font-bold">Class / Year: </span>
@@ -1174,78 +1252,6 @@ export function LabReportModal({
               </div>
               <div className="text-neutral-500">Page 1 of {estPages}</div>
             </div>
-          </div>
-        </div>
-
-        {/* Modal Bottom Actions */}
-        <div className="w-full p-4 sm:p-5 bg-[#0a0c10] border-t-2 border-neutral-800 flex flex-wrap items-center justify-between gap-4 text-xs text-neutral-300 no-print">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="flex items-center gap-2 cursor-pointer text-neutral-200 font-medium select-none">
-              <input
-                type="checkbox"
-                checked={includeOutput}
-                onChange={(e) => setIncludeOutput(e.target.checked)}
-                className="accent-amber-400 rounded w-4 h-4 cursor-pointer"
-              />
-              <span>Include Output</span>
-            </label>
-
-            {graphicsPreviewUrl && (
-              <label className="flex items-center gap-2 cursor-pointer text-purple-300 font-medium select-none">
-                <input
-                  type="checkbox"
-                  checked={includeGraphics}
-                  onChange={(e) => setIncludeGraphics(e.target.checked)}
-                  className="accent-purple-400 rounded w-4 h-4 cursor-pointer"
-                />
-                <span>Include BGI Graphics</span>
-              </label>
-            )}
-
-            {exportFeedback && (
-              <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-                <CheckCircle2 size={14} />
-                <span>{exportFeedback}</span>
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-lg text-xs font-medium cursor-pointer transition-colors"
-            >
-              Close
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadHtml}
-              className="px-3.5 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
-              title="Download standalone styled HTML report"
-            >
-              <FileCode size={14} className="text-purple-400" />
-              <span>HTML</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleBrowserPrint}
-              className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
-              title="Open browser print dialog"
-            >
-              <Printer size={14} />
-              <span>Print</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadPdf}
-              disabled={isGeneratingPdf}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-50 text-neutral-950 font-bold rounded-lg text-xs flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40 transition-colors"
-              title="Download PDF"
-            >
-              <Download size={15} />
-              <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download PDF'}</span>
-            </button>
           </div>
         </div>
       </div>

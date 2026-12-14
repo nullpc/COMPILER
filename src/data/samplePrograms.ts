@@ -541,5 +541,47 @@ int main() {
     return 0;
 }
 `
+  },
+  {
+    id: 'multi-file-header',
+    title: '17. Multi-File Project (#include "math_utils.h")',
+    filename: 'main.c',
+    category: 'Functions & Pointers',
+    description: 'Demonstrates splitting C code across custom header (.h) and source (.c) tabs.',
+    code: `#include <stdio.h>
+#include "math_utils.h"
+
+int main() {
+    int a = 6, b = 4;
+    printf("Add(%d, %d)    = %d\\n", a, b, add(a, b));
+    printf("Square(%d)    = %d\\n", a, SQUARE(a));
+    printf("Factorial(%d) = %d\\n", b, factorial(b));
+    return 0;
+}
+`,
+    extraFiles: [
+      {
+        name: 'math_utils.h',
+        content: `#ifndef MATH_UTILS_H
+#define MATH_UTILS_H
+
+#define SQUARE(x) ((x) * (x))
+
+int add(int x, int y) {
+    return x + y;
+}
+
+int factorial(int n) {
+    int res = 1;
+    for (int i = 2; i <= n; i++) {
+        res *= i;
+    }
+    return res;
+}
+
+#endif
+`
+      }
+    ]
   }
 ];
