@@ -358,34 +358,17 @@ export function LabReportModal({
       const finalFileName = buildReportFileName(config, 'pdf');
 
       const blob = doc.output('blob');
-      const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-
-      let shared = false;
-      if (isMobile && typeof navigator.share === 'function') {
-        try {
-          const pdfFile = new File([blob], finalFileName, { type: 'application/pdf' });
-          if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
-            await navigator.share({ files: [pdfFile], title: finalFileName });
-            shared = true;
-          }
-        } catch {
-          // User closed share sheet -> fall through to direct download
-        }
-      }
-
-      if (!shared) {
-        const blobUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.download = finalFileName;
-        link.rel = 'noopener';
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          document.body.removeChild(link);
-          URL.revokeObjectURL(blobUrl);
-        }, 15000);
-      }
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = finalFileName;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        document.body.removeChild(link);
+        URL.revokeObjectURL(blobUrl);
+      }, 15000);
 
       flashFeedback(`Downloaded crisp vector PDF (${totalPages} ${totalPages === 1 ? 'page' : 'pages'})`);
     } catch (err: any) {

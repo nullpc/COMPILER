@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -419,10 +420,18 @@ async function startServer() {
     }
   });
 
+  const httpServer = createHttpServer(app);
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : true,
+        ws: { server: httpServer },
+        watch: hmrDisabled ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -434,7 +443,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(
       `CForge server running at http://${HOST}:${PORT} (${IS_PROD ? 'production' : 'development'}) | GCC: ${gccVersion ? 'ready' : 'unavailable'}`
     );
