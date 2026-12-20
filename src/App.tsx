@@ -6,12 +6,14 @@ import { OutputConsole } from './components/OutputConsole';
 import { SavedCodesDrawer } from './components/SavedCodesDrawer';
 import { PasteCodeModal } from './components/PasteCodeModal';
 import { ExamplesModal } from './components/ExamplesModal';
+import { CodeBankModal } from './components/CodeBankModal';
 import { ShortcutsGuideModal } from './components/ShortcutsGuideModal';
 import { LabReportModal } from './components/LabReportModal';
 import { ShareModal } from './components/ShareModal';
 import { LabAssignmentModal } from './components/LabAssignmentModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { CompilerPortalPage } from './components/CompilerPortalPage';
+import { CodeBankProgram } from './data/codeBankPrograms';
 import { storageService, DEFAULT_PROGRAM } from './services/storageService';
 import { CInterpreter } from './engine/cInterpreter';
 import { runDebugTrace } from './engine/debuggerEngine';
@@ -113,6 +115,7 @@ export default function App() {
   // Modals state
   const [isSavedDrawerOpen, setIsSavedDrawerOpen] = useState(false);
   const [isExamplesOpen, setIsExamplesOpen] = useState(false);
+  const [isCodeBankOpen, setIsCodeBankOpen] = useState(false);
   const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isLabReportOpen, setIsLabReportOpen] = useState(false);
@@ -131,7 +134,7 @@ export default function App() {
 
   // Sync browser document title
   useEffect(() => {
-    document.title = 'CForge - Online C & Turbo C++ IDE | Developed by Maaz Patwekar';
+    document.title = 'CForge — Online C/C++ Compiler | Developed by Maaz Patwekar';
   }, []);
 
   // Probe optional Strict GCC/G++ backend availability on startup
@@ -152,6 +155,7 @@ export default function App() {
         setIsModified(false);
         setExecutionResult(null);
         setDebugTrace(null);
+        setLabGradingReport(null);
         setInputBuffer([]);
         setCustomStdin(shared.stdin || '');
         setCurrentView('compiler');
@@ -179,6 +183,7 @@ export default function App() {
         setExecutionResult(null);
         setDebugTrace(null);
         setInputBuffer([]);
+        setCustomStdin('');
         setCurrentView('compiler');
         setIsLabModeOpen(true);
         clearUrlHash();
@@ -229,6 +234,9 @@ export default function App() {
     if (debugTrace) {
       setDebugTrace(null);
     }
+    if (labGradingReport) {
+      setLabGradingReport(null);
+    }
   };
 
   const handleCreateProjectFile = (newName: string) => {
@@ -248,6 +256,7 @@ export default function App() {
     setProjectFiles((prev) => [...prev, { name: newName, content: starter }]);
     setActiveFileName(newName);
     setIsModified(true);
+    setLabGradingReport(null);
     showToast(`Added "${newName}" to project`, 'success');
   };
 
@@ -258,6 +267,7 @@ export default function App() {
       setActiveFileName(entryFile.name);
     }
     setIsModified(true);
+    setLabGradingReport(null);
     showToast(`Removed "${targetName}" from project`, 'info');
   };
 
@@ -476,6 +486,7 @@ export default function App() {
     setIsModified(false);
     setExecutionResult(null);
     setDebugTrace(null);
+    setLabGradingReport(null);
     setInputBuffer([]);
     setMobileTab('editor');
     showToast(`Loaded "${program.filename}" into editor`, 'info');
@@ -538,6 +549,7 @@ export default function App() {
     setIsModified(true);
     setExecutionResult(null);
     setDebugTrace(null);
+    setLabGradingReport(null);
     setInputBuffer([]);
     if (autoRun) {
       executeCode(nextFiles, customStdin.trim() ? [customStdin] : []);
@@ -554,6 +566,7 @@ export default function App() {
     setIsModified(false);
     setExecutionResult(null);
     setDebugTrace(null);
+    setLabGradingReport(null);
     setInputBuffer([]);
     showToast('Loaded fresh Hello World in C (main.c)', 'info');
   };
@@ -570,9 +583,32 @@ export default function App() {
     setIsModified(false);
     setExecutionResult(null);
     setDebugTrace(null);
+    setLabGradingReport(null);
     setInputBuffer([]);
     setMobileTab('editor');
     showToast(`Loaded sample: ${sample.title}`, 'info');
+  };
+
+  // Load or run a starter program from Code Bank (C / C++)
+  const handleSelectCodeBankProgram = (program: CodeBankProgram, autoRun = false) => {
+    const files: ProjectFile[] = [{ name: program.filename, content: program.code }];
+    const sampleStdin = program.sampleInput || '';
+    setProjectFiles(files);
+    setActiveFileName(program.filename);
+    setActiveProgramId(null);
+    setIsModified(false);
+    setExecutionResult(null);
+    setDebugTrace(null);
+    setLabGradingReport(null);
+    setInputBuffer([]);
+    setCustomStdin(sampleStdin);
+    setCurrentView('compiler');
+    setMobileTab(autoRun ? 'output' : 'editor');
+    if (autoRun) {
+      executeCode(files, sampleStdin.trim() ? [sampleStdin] : []);
+    } else {
+      showToast(`Loaded ${program.title} (${program.filename})`, 'info');
+    }
   };
 
   // Handle uploaded / dropped file (imports .h headers as a new project tab, or replaces entry for .c/.cpp)
@@ -593,6 +629,7 @@ export default function App() {
           });
           setActiveFileName(file.name);
           setIsModified(true);
+          setLabGradingReport(null);
           showToast(`Added header tab "${file.name}"`, 'success');
         } else {
           setProjectFiles([{ name: file.name, content: text }, ...projectFiles.slice(1)]);
@@ -601,6 +638,7 @@ export default function App() {
           setIsModified(true);
           setExecutionResult(null);
           setDebugTrace(null);
+          setLabGradingReport(null);
           showToast(`Imported ${file.name}`, 'success');
         }
       }
@@ -653,6 +691,7 @@ export default function App() {
       setExecutionResult(null);
       setDebugTrace(null);
       setInputBuffer([]);
+      setCustomStdin('');
     }
     showToast(`Active Practical ${assignment.practicalNo}: ${assignment.title}`, 'info');
   };
@@ -663,6 +702,7 @@ export default function App() {
       if (e.key === 'Escape') {
         setIsSavedDrawerOpen(false);
         setIsExamplesOpen(false);
+        setIsCodeBankOpen(false);
         setIsPasteModalOpen(false);
         setIsShortcutsOpen(false);
         setIsLabReportOpen(false);
@@ -767,6 +807,7 @@ export default function App() {
           }}
           onOpenLabReport={() => setIsLabReportOpen(true)}
           onOpenSavedCodes={() => setIsSavedDrawerOpen(true)}
+          onOpenCodeBank={() => setIsCodeBankOpen(true)}
         />
       ) : (
         <>
@@ -791,6 +832,7 @@ export default function App() {
             onOpenShare={() => setIsShareModalOpen(true)}
             onOpenLabMode={() => setIsLabModeOpen(true)}
             onOpenSavedDrawer={() => setIsSavedDrawerOpen(true)}
+            onOpenCodeBank={() => setIsCodeBankOpen(true)}
             onOpenExamples={() => setIsExamplesOpen(true)}
             onOpenPasteModal={() => setIsPasteModalOpen(true)}
             onOpenShortcuts={() => setIsShortcutsOpen(true)}
@@ -914,6 +956,13 @@ export default function App() {
         isOpen={isExamplesOpen}
         onClose={() => setIsExamplesOpen(false)}
         onSelectProgram={handleSelectSample}
+      />
+
+      {/* Code Bank (15 C & 15 C++ Starter Programs) Modal */}
+      <CodeBankModal
+        isOpen={isCodeBankOpen}
+        onClose={() => setIsCodeBankOpen(false)}
+        onLoadProgram={handleSelectCodeBankProgram}
       />
 
       {/* Keyboard Shortcuts & Help Modal */}

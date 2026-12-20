@@ -21,10 +21,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: './',
-          name: 'CForge - Offline C & Turbo C++ Compiler',
+          name: 'CForge — Online C/C++ Compiler',
           short_name: 'CForge',
           description:
-            'Offline-ready C and Turbo C++ IDE with step-by-step debugger, multi-file projects, lab assignments, and A4 PDF report export.',
+            'Offline-ready Online C/C++ Compiler with step-by-step debugger, multi-file projects, lab assignments, and A4 PDF report export.',
           theme_color: '#090b10',
           background_color: '#090b10',
           display: 'standalone',

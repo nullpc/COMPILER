@@ -5,6 +5,9 @@ const DRAFT_KEY = 'turboc_current_draft_v3';
 const FILENAME_KEY = 'turboc_current_filename_v3';
 const ACTIVE_ID_KEY = 'turboc_current_active_id_v3';
 const PROJECT_DRAFT_KEY = 'turboc_project_files_draft_v1';
+const SAVED_CLEAN_MIGRATION_KEY = 'turboc_saved_only_hello_migrated_v1';
+
+const LEGACY_SEED_IDS = new Set(['sample-calc', 'sample-graphics']);
 
 export const DEFAULT_PROGRAM: SavedProgram = {
   id: 'default-hello',
@@ -27,78 +30,7 @@ int main() {
 `
 };
 
-export const INITIAL_SAVED_PROGRAMS: SavedProgram[] = [
-  DEFAULT_PROGRAM,
-  {
-    id: 'sample-calc',
-    filename: 'SUM.C',
-    title: 'Addition of Two Numbers with scanf',
-    language: 'c',
-    createdAt: Date.now() - 72000000,
-    updatedAt: Date.now() - 72000000,
-    description: 'Demonstrates user input with scanf and formatted output with printf.',
-    tags: ['Math', 'BCA Sem 1'],
-    code: `#include <stdio.h>
-#include <conio.h>
-
-void main() {
-    int a, b, sum;
-    clrscr();
-    
-    printf("--- SUM CALCULATOR ---\\n");
-    printf("Enter first number: ");
-    scanf("%d", &a);
-    
-    printf("Enter second number: ");
-    scanf("%d", &b);
-    
-    sum = a + b;
-    printf("\\nResult: %d + %d = %d\\n", a, b, sum);
-    
-    printf("\\nCalculation complete. Press key to exit.");
-    getch();
-}
-`
-  },
-  {
-    id: 'sample-graphics',
-    filename: 'CIRCLES.C',
-    title: 'Concentric Circles with graphics.h',
-    language: 'c',
-    createdAt: Date.now() - 36000000,
-    updatedAt: Date.now() - 36000000,
-    description: 'Renders multiple concentric colored circles using graphics.h and initgraph.',
-    tags: ['Graphics.h', 'BCA Sem 2'],
-    code: `#include <graphics.h>
-#include <conio.h>
-#include <stdio.h>
-
-void main() {
-    int gd = DETECT, gm;
-    int x, y, radius;
-    
-    initgraph(&gd, &gm, "C:\\\\TURBOC3\\\\BGI");
-    
-    outtextxy(140, 30, "TURBO C++ GRAPHICS.H DEMONSTRATION");
-    
-    x = 320;
-    y = 220;
-    
-    /* Draw concentric circles */
-    for (radius = 25; radius <= 160; radius += 25) {
-        setcolor(radius / 20);
-        circle(x, y, radius);
-    }
-    
-    rectangle(80, 70, 560, 370);
-    
-    outtextxy(180, 400, "Press any key to close graphics window...");
-    getch();
-    closegraph();
-}
-`
-  }
-];
+export const INITIAL_SAVED_PROGRAMS: SavedProgram[] = [DEFAULT_PROGRAM];
 
 export const storageService = {
   getSavedPrograms(): SavedProgram[] {
@@ -106,9 +38,28 @@ export const storageService = {
       const data = localStorage.getItem(STORAGE_KEY);
       if (!data) {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_SAVED_PROGRAMS));
+        localStorage.setItem(SAVED_CLEAN_MIGRATION_KEY, '1');
         return INITIAL_SAVED_PROGRAMS;
       }
-      return JSON.parse(data);
+
+      const parsed = JSON.parse(data) as SavedProgram[];
+
+      // One-time cleanup: remove legacy unmodified pre-seeded samples while keeping user programs & Hello World
+      if (!localStorage.getItem(SAVED_CLEAN_MIGRATION_KEY)) {
+        const cleaned = parsed.filter((p) => {
+          if (LEGACY_SEED_IDS.has(p.id)) {
+            if (p.id === 'sample-calc' && p.filename === 'SUM.C') return false;
+            if (p.id === 'sample-graphics' && p.filename === 'CIRCLES.C') return false;
+          }
+          return true;
+        });
+        const finalList = cleaned.length > 0 ? cleaned : INITIAL_SAVED_PROGRAMS;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(finalList));
+        localStorage.setItem(SAVED_CLEAN_MIGRATION_KEY, '1');
+        return finalList;
+      }
+
+      return parsed;
     } catch (err) {
       console.warn('Failed to load saved programs from localStorage', err);
       return INITIAL_SAVED_PROGRAMS;
@@ -146,7 +97,7 @@ export const storageService = {
       language: program.filename.toLowerCase().endsWith('.cpp') ? 'cpp' : 'c',
       createdAt: now,
       updatedAt: now,
-      description: program.description || 'Saved in Turbo C++ Online',
+      description: program.description || 'Saved in CForge — Online C/C++ Compiler',
       tags: program.tags || ['Saved']
     };
 
@@ -300,7 +251,7 @@ export const storageService = {
     const programs = this.getSavedPrograms();
     const payload = {
       exportDate: new Date().toISOString(),
-      generator: 'Online Turbo C++ Compiler By Maaz Patwekar - DYPCET',
+      generator: 'CForge — Online C/C++ Compiler | Developed by Maaz Patwekar',
       programs
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });

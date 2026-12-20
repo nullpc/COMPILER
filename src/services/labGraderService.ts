@@ -104,14 +104,17 @@ function normalizeOutput(text: string): string {
     .trim();
 }
 
-function tokenizeStdin(input: string): string[] {
-  const trimmed = input.trim();
-  if (!trimmed) return [];
-  return trimmed.split(/\s+/);
-}
-
-function computeVerificationCode(assignmentId: string, code: string, passed: number, total: number): string {
-  const seed = `${assignmentId}|${code.trim()}|${passed}/${total}`;
+function computeVerificationCode(
+  assignmentId: string,
+  filesMap: Record<string, string>,
+  passed: number,
+  total: number
+): string {
+  const combinedSource = Object.keys(filesMap)
+    .sort()
+    .map((name) => `${name}:${(filesMap[name] ?? '').trim()}`)
+    .join('\n---\n');
+  const seed = `${assignmentId}|${combinedSource}|${passed}/${total}`;
   let hash = 2166136261;
   for (let i = 0; i < seed.length; i++) {
     hash ^= seed.charCodeAt(i);
@@ -138,6 +141,8 @@ export async function gradeLabAssignment(options: {
 
   for (const tc of assignment.testCases) {
     const start = performance.now();
+    const safeInput = typeof tc.input === 'string' ? tc.input : '';
+    const safeExpected = typeof tc.expectedOutput === 'string' ? tc.expectedOutput : '';
     let actualOutput = '';
     let error: string | undefined;
 
@@ -145,7 +150,7 @@ export async function gradeLabAssignment(options: {
       const res = await executeWithGccBackend({
         files: filesMap,
         entryFile,
-        stdin: tc.input,
+        stdin: safeInput,
         compileOnly: false,
       });
       actualOutput = res.logs
@@ -161,7 +166,8 @@ export async function gradeLabAssignment(options: {
         error = stderrText || 'Execution failed';
       }
     } else {
-      const res = CInterpreter.run(entryCode, tokenizeStdin(tc.input), filesMap, entryFile);
+      const stdinLines = safeInput.trim().length > 0 ? [safeInput] : [];
+      const res = CInterpreter.run(entryCode, stdinLines, filesMap, entryFile);
       actualOutput = res.logs
         .filter((l) => l.type === 'stdout')
         .map((l) => l.text)
@@ -178,17 +184,17 @@ export async function gradeLabAssignment(options: {
       }
     }
 
-    const normExpected = normalizeOutput(tc.expectedOutput);
+    const normExpected = normalizeOutput(safeExpected);
     const normActual = normalizeOutput(actualOutput);
     const passed = !error && normActual === normExpected;
 
     results.push({
       testCaseId: tc.id,
       label: tc.label || `Test Case`,
-      isHidden: tc.isHidden,
+      isHidden: Boolean(tc.isHidden),
       passed,
-      input: tc.input,
-      expectedOutput: tc.expectedOutput,
+      input: safeInput,
+      expectedOutput: safeExpected,
       actualOutput: normActual,
       error,
       executionTimeMs: Math.round(performance.now() - start),
@@ -212,7 +218,7 @@ export async function gradeLabAssignment(options: {
     hiddenTotal: hidden.length,
     engineUsed: engineMode,
     gradedAt: new Date().toLocaleString(),
-    verificationCode: computeVerificationCode(assignment.id, entryCode, passedCount, results.length),
+    verificationCode: computeVerificationCode(assignment.id, filesMap, passedCount, results.length),
     results,
   };
 }

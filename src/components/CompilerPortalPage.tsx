@@ -19,7 +19,8 @@ import {
   ArrowRight,
   Layers,
   Copy,
-  Check
+  Check,
+  Library
 } from 'lucide-react';
 import { SAMPLE_PROGRAMS } from '../data/samplePrograms';
 import { SampleProgram } from '../types/compiler';
@@ -29,6 +30,7 @@ interface CompilerPortalPageProps {
   onLaunchCompiler: (initialSample?: SampleProgram) => void;
   onOpenLabReport: () => void;
   onOpenSavedCodes: () => void;
+  onOpenCodeBank?: () => void;
   compilerName?: string;
   compilerSubtitle?: string;
 }
@@ -37,6 +39,7 @@ export function CompilerPortalPage({
   onLaunchCompiler,
   onOpenLabReport,
   onOpenSavedCodes,
+  onOpenCodeBank,
   compilerName = 'CForge',
   compilerSubtitle = 'Developed by Maaz Patwekar'
 }: CompilerPortalPageProps) {
@@ -92,7 +95,7 @@ int main() {
           <span className="text-neutral-500">•</span>
           <span>Developed by <strong className="text-amber-400">Maaz Patwekar</strong></span>
           <span className="text-neutral-500">•</span>
-          <span className="text-blue-300 font-medium">Online C &amp; Turbo C++ IDE</span>
+          <span className="text-blue-300 font-medium">Online C/C++ Compiler</span>
         </div>
       </div>
 
@@ -189,7 +192,7 @@ int main() {
             <div className="lg:col-span-7 space-y-6">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-950/80 border border-blue-800/80 text-blue-300 text-xs font-mono">
                 <Sparkles size={13} className="text-amber-400" />
-                <span>CForge C &amp; C++ Compiler Engine · conio.h &amp; BGI</span>
+                <span>CForge · Online C/C++ Compiler · conio.h &amp; BGI</span>
               </div>
 
               <h1 className="text-3xl sm:text-5xl lg:text-5xl font-black tracking-tight text-white leading-[1.15]">
@@ -243,6 +246,16 @@ int main() {
                   <Save size={15} className="text-blue-400" />
                   <span>Saved Codes</span>
                 </button>
+
+                {onOpenCodeBank && (
+                  <button
+                    onClick={onOpenCodeBank}
+                    className="px-4 py-3 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-300 border border-cyan-500/40 rounded-xl text-sm font-semibold flex items-center gap-2 transition-all cursor-pointer"
+                  >
+                    <Library size={15} className="text-cyan-400" />
+                    <span>Code Bank (C &amp; C++)</span>
+                  </button>
+                )}
               </div>
 
               {/* Trust Badges */}
@@ -687,7 +700,7 @@ int main() {
         <div className="max-w-[1580px] mx-auto flex flex-col md:flex-row items-center justify-between gap-6 text-center md:text-left">
           <div className="space-y-1">
             <div className="font-bold text-white text-sm">
-              Online Turbo C++ Compiler & Lab Assistant
+              {compilerName} — Online C/C++ Compiler
             </div>
             <div className="text-neutral-400">
               Developed by <strong className="text-white">Maaz Patwekar</strong> · Designed for <span className="text-amber-400 font-medium">DYPCET and All Students From other Colleges</span>
@@ -695,7 +708,7 @@ int main() {
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-4 text-neutral-400">
-            <button onClick={() => onLaunchCompiler()} className="hover:text-white cursor-pointer">Online Compiler</button>
+            <button onClick={() => onLaunchCompiler()} className="hover:text-white cursor-pointer">Open Compiler</button>
             <span>•</span>
             <button onClick={onOpenLabReport} className="hover:text-white cursor-pointer">Lab Report PDF</button>
             <span>•</span>

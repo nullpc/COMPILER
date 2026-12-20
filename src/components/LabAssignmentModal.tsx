@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Award,
   Check,
@@ -41,6 +41,37 @@ interface LabAssignmentModalProps {
   onExportVerifiedPdf: () => void;
 }
 
+const DEFAULT_C_STARTER = `#include <stdio.h>
+
+long long fact(int n) {
+    if (n <= 1) return 1;
+    return n * fact(n - 1);
+}
+
+int main() {
+    int n;
+    scanf("%d", &n);
+    printf("%lld\\n", fact(n));
+    return 0;
+}
+`;
+
+const DEFAULT_CPP_STARTER = `#include <iostream>
+using namespace std;
+
+long long fact(int n) {
+    if (n <= 1) return 1;
+    return n * fact(n - 1);
+}
+
+int main() {
+    int n;
+    cin >> n;
+    cout << fact(n) << endl;
+    return 0;
+}
+`;
+
 export const LabAssignmentModal: React.FC<LabAssignmentModalProps> = ({
   isOpen,
   onClose,
@@ -54,8 +85,28 @@ export const LabAssignmentModal: React.FC<LabAssignmentModalProps> = ({
   onGradingComplete,
   onExportVerifiedPdf,
 }) => {
-  const [mode, setMode] = useState<'student' | 'faculty'>(activeAssignment ? 'student' : 'student');
+  const [mode, setMode] = useState<'student' | 'faculty'>('student');
   const [isRunningTests, setIsRunningTests] = useState(false);
+
+  // Race-condition guard for async grading (e.g. Strict GCC mode)
+  const gradingRunRef = useRef(0);
+  const activeAssignmentIdRef = useRef<string | null>(activeAssignment?.id ?? null);
+  useEffect(() => {
+    activeAssignmentIdRef.current = activeAssignment?.id ?? null;
+    if (!activeAssignment) {
+      gradingRunRef.current += 1;
+      setIsRunningTests(false);
+    }
+  }, [activeAssignment]);
+
+  // Auto-switch to Student Grader whenever a new assignment becomes active (e.g. via #lab= link)
+  const lastActiveIdRef = useRef<string | null>(activeAssignment?.id ?? null);
+  useEffect(() => {
+    if (activeAssignment && activeAssignment.id !== lastActiveIdRef.current) {
+      setMode('student');
+    }
+    lastActiveIdRef.current = activeAssignment?.id ?? null;
+  }, [activeAssignment]);
 
   // Faculty builder state
   const [draftTitle, setDraftTitle] = useState('Factorial Using Recursion');
@@ -64,31 +115,22 @@ export const LabAssignmentModal: React.FC<LabAssignmentModalProps> = ({
     'Write a C program to read a non-negative integer N and print N! (factorial of N).'
   );
   const [draftLang, setDraftLang] = useState<'c' | 'cpp'>('c');
-  const [draftStarter, setDraftStarter] = useState(`#include <stdio.h>
-
-long long fact(int n) {
-    if (n <= 1) return 1;
-    return n * fact(n - 1);
-}
-
-int main() {
-    int n;
-    scanf("%d", &n);
-    printf("%lld\\n", fact(n));
-    return 0;
-}
-`);
+  const [draftStarter, setDraftStarter] = useState(DEFAULT_C_STARTER);
   const [draftTests, setDraftTests] = useState<LabTestCase[]>([
     { id: 'f-1', label: 'Factorial of 5', input: '5', expectedOutput: '120', isHidden: false },
     { id: 'f-2', label: 'Base case 0', input: '0', expectedOutput: '1', isHidden: false },
     { id: 'f-3', label: 'Hidden: Factorial of 10', input: '10', expectedOutput: '3628800', isHidden: true },
   ]);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [generatedLink, setGeneratedLink] = useState<string | null>(null);
+  const [facultyError, setFacultyError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
   const handleRunAutoGrader = async () => {
-    if (!activeAssignment) return;
+    if (!activeAssignment || activeAssignment.testCases.length === 0) return;
+    const runId = ++gradingRunRef.current;
+    const targetId = activeAssignment.id;
     setIsRunningTests(true);
     try {
       const report = await gradeLabAssignment({
@@ -97,10 +139,26 @@ int main() {
         entryFile,
         engineMode,
       });
-      onGradingComplete(report);
+      if (gradingRunRef.current === runId && activeAssignmentIdRef.current === targetId) {
+        onGradingComplete(report);
+      }
     } finally {
-      setIsRunningTests(false);
+      if (gradingRunRef.current === runId) {
+        setIsRunningTests(false);
+      }
     }
+  };
+
+  const validDraftTests = draftTests.filter((t) => t.expectedOutput.trim().length > 0);
+  const skippedDraftTestCount = draftTests.length - validDraftTests.length;
+
+  const validateFacultyDraft = (): string | null => {
+    if (!draftTitle.trim()) return 'Please enter a Practical Title.';
+    if (!draftStarter.trim()) return 'Starter code cannot be empty.';
+    if (validDraftTests.length === 0) {
+      return 'Add at least 1 test case with a non-empty expected output before sharing or testing.';
+    }
+    return null;
   };
 
   const buildDraftAssignment = (): LabAssignment => ({
@@ -110,27 +168,70 @@ int main() {
     aim: draftAim.trim() || draftTitle.trim(),
     language: draftLang,
     starterCode: draftStarter,
-    testCases: draftTests.filter((t) => t.expectedOutput.trim().length > 0),
+    testCases: validDraftTests,
     author: 'Faculty Mode',
   });
 
+  const copyTextWithFallback = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
   const handleCopyAssignmentLink = async () => {
+    const err = validateFacultyDraft();
+    if (err) {
+      setFacultyError(err);
+      setGeneratedLink(null);
+      return;
+    }
+    setFacultyError(null);
     const built = buildDraftAssignment();
     const url = encodeLabAssignmentUrl(built);
-    try {
-      await navigator.clipboard.writeText(url);
+    setGeneratedLink(url);
+    const ok = await copyTextWithFallback(url);
+    if (ok) {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2400);
-    } catch {
-      // Fallback
+    } else {
+      setFacultyError('Clipboard blocked by browser. Copy the generated link manually below.');
+    }
+  };
+
+  const handleLanguageChange = (nextLang: 'c' | 'cpp') => {
+    setDraftLang(nextLang);
+    if (nextLang === 'cpp' && draftStarter.trim() === DEFAULT_C_STARTER.trim()) {
+      setDraftStarter(DEFAULT_CPP_STARTER);
+    } else if (nextLang === 'c' && draftStarter.trim() === DEFAULT_CPP_STARTER.trim()) {
+      setDraftStarter(DEFAULT_C_STARTER);
     }
   };
 
   const handleAddTestCase = (hidden: boolean) => {
+    setFacultyError(null);
     setDraftTests((prev) => [
       ...prev,
       {
-        id: `tc-${Date.now().toString(36)}-${prev.length}`,
+        id: `tc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         label: hidden ? `Hidden Test ${prev.length + 1}` : `Visible Test ${prev.length + 1}`,
         input: '',
         expectedOutput: '',
@@ -220,9 +321,14 @@ int main() {
                         >
                           <div>
                             <div className="flex items-center justify-between text-[11px] mb-2">
-                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-bold">
-                                Practical {preset.practicalNo}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-bold">
+                                  Practical {preset.practicalNo}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase">
+                                  {preset.language === 'cpp' ? 'C++' : 'C'}
+                                </span>
+                              </div>
                               <span className="text-slate-500 font-mono">
                                 {vis} visible · {hid} hidden
                               </span>
@@ -251,6 +357,9 @@ int main() {
                         <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold text-xs">
                           Practical {activeAssignment.practicalNo}
                         </span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase">
+                          {activeAssignment.language === 'cpp' ? 'C++' : 'C'}
+                        </span>
                         <h3 className="text-base font-bold text-white">{activeAssignment.title}</h3>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -277,13 +386,15 @@ int main() {
                       <button
                         type="button"
                         onClick={() => void handleRunAutoGrader()}
-                        disabled={isRunningTests}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg cursor-pointer"
+                        disabled={isRunningTests || activeAssignment.testCases.length === 0}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold shadow-lg cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
                         <span>
                           {isRunningTests
                             ? 'Grading Test Cases...'
+                            : activeAssignment.testCases.length === 0
+                            ? 'No Test Cases Defined'
                             : `Run All ${activeAssignment.testCases.length} Test Cases (${engineMode === 'gcc' ? 'Strict GCC' : 'Browser'})`}
                         </span>
                       </button>
@@ -308,7 +419,7 @@ int main() {
                   {gradingReport && gradingReport.assignmentId === activeAssignment.id && (
                     <div
                       className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
-                        gradingReport.passedCount === gradingReport.totalCount
+                        gradingReport.totalCount > 0 && gradingReport.passedCount === gradingReport.totalCount
                           ? 'bg-emerald-500/12 border-emerald-500/45'
                           : 'bg-amber-500/10 border-amber-500/40'
                       }`}
@@ -316,7 +427,7 @@ int main() {
                       <div className="flex items-center gap-3">
                         <Award
                           className={`w-8 h-8 ${
-                            gradingReport.passedCount === gradingReport.totalCount
+                            gradingReport.totalCount > 0 && gradingReport.passedCount === gradingReport.totalCount
                               ? 'text-emerald-400'
                               : 'text-amber-400'
                           }`}
@@ -464,7 +575,7 @@ int main() {
                   </label>
                   <select
                     value={draftLang}
-                    onChange={(e) => setDraftLang(e.target.value as 'c' | 'cpp')}
+                    onChange={(e) => handleLanguageChange(e.target.value as 'c' | 'cpp')}
                     className="w-full rounded-lg border border-slate-700 bg-[#070a10] px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
                   >
                     <option value="c">C (main.c)</option>
@@ -601,11 +712,62 @@ int main() {
                 </div>
               </div>
 
+              {/* Validation / Fallback Link Box */}
+              {skippedDraftTestCount > 0 && (
+                <div className="rounded-lg border border-amber-500/35 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+                  {skippedDraftTestCount} test case{skippedDraftTestCount === 1 ? '' : 's'} with empty Expected Output will be ignored when sharing or previewing.
+                </div>
+              )}
+
+              {facultyError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-950/25 px-3 py-2 text-xs text-rose-200">
+                  {facultyError}
+                </div>
+              )}
+
+              {generatedLink && (
+                <div className="rounded-lg border border-sky-500/35 bg-sky-950/20 p-3 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-sky-300">
+                    Shareable Student Assignment Link ({validDraftTests.length} test case{validDraftTests.length === 1 ? '' : 's'} encoded):
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={generatedLink}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="flex-1 rounded border border-slate-700 bg-[#05080f] px-2.5 py-1.5 text-[11px] font-mono text-slate-200 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextWithFallback(generatedLink).then((ok) => {
+                          if (ok) {
+                            setCopiedLink(true);
+                            setTimeout(() => setCopiedLink(false), 2400);
+                          }
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Faculty Actions */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
                 <button
                   type="button"
                   onClick={() => {
+                    const err = validateFacultyDraft();
+                    if (err) {
+                      setFacultyError(err);
+                      return;
+                    }
+                    setFacultyError(null);
                     const built = buildDraftAssignment();
                     onActivateAssignment(built, true);
                     setMode('student');

@@ -95,13 +95,30 @@ export function decodeLabAssignmentFromHash(hash?: string): LabAssignment | null
       return null;
     }
     const testCases = Array.isArray(parsed.testCases)
-      ? parsed.testCases.filter(
-          (tc) =>
-            tc &&
-            typeof tc.id === 'string' &&
-            typeof tc.expectedOutput === 'string'
-        )
+      ? parsed.testCases
+          .filter(
+            (tc) =>
+              tc &&
+              typeof tc.id === 'string' &&
+              tc.id.trim().length > 0 &&
+              typeof tc.expectedOutput === 'string'
+          )
+          .map((tc, idx) => ({
+            id: tc.id,
+            label: typeof tc.label === 'string' && tc.label.trim() ? tc.label : `Test Case ${idx + 1}`,
+            input: typeof tc.input === 'string' ? tc.input : '',
+            expectedOutput: tc.expectedOutput,
+            isHidden: Boolean(tc.isHidden),
+          }))
       : [];
+    const extraFiles: ProjectFile[] | undefined = Array.isArray(parsed.extraFiles)
+      ? parsed.extraFiles
+          .filter(
+            (f): f is ProjectFile =>
+              Boolean(f && typeof f.name === 'string' && f.name.trim() && typeof f.content === 'string')
+          )
+          .slice(0, 19)
+      : undefined;
     return {
       id: typeof parsed.id === 'string' ? parsed.id : `lab-${Date.now()}`,
       title: parsed.title,
@@ -109,7 +126,7 @@ export function decodeLabAssignmentFromHash(hash?: string): LabAssignment | null
       aim: typeof parsed.aim === 'string' ? parsed.aim : parsed.title,
       language: parsed.language === 'cpp' ? 'cpp' : 'c',
       starterCode: parsed.starterCode,
-      extraFiles: Array.isArray(parsed.extraFiles) ? parsed.extraFiles : undefined,
+      extraFiles: extraFiles?.length ? extraFiles : undefined,
       testCases,
       author: typeof parsed.author === 'string' ? parsed.author : undefined,
     };

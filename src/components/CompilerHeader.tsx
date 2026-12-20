@@ -14,7 +14,8 @@ import {
   Share2,
   Bug,
   GraduationCap,
-  Cpu
+  Cpu,
+  Library
 } from 'lucide-react';
 import { CompilerTheme, ExecutionEngineMode } from '../types/compiler';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -39,6 +40,7 @@ interface CompilerHeaderProps {
   onOpenShare?: () => void;
   onOpenLabMode?: () => void;
   onOpenSavedDrawer: () => void;
+  onOpenCodeBank?: () => void;
   onOpenExamples: () => void;
   onOpenPasteModal: () => void;
   onOpenShortcuts: () => void;
@@ -68,6 +70,7 @@ export function CompilerHeader({
   onOpenShare,
   onOpenLabMode,
   onOpenSavedDrawer,
+  onOpenCodeBank,
   onOpenExamples,
   onOpenPasteModal,
   onOpenShortcuts,
@@ -259,6 +262,19 @@ export function CompilerHeader({
               <BookOpen size={12} className="text-blue-400" />
               <span>Syllabus Examples</span>
             </button>
+            {onOpenCodeBank && (
+              <>
+                <span>·</span>
+                <button
+                  onClick={onOpenCodeBank}
+                  className="hover:text-cyan-300 text-cyan-400 font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                  title="Browse 15 C & 15 C++ beginner programs (Code Bank)"
+                >
+                  <Library size={12} />
+                  <span>Code Bank</span>
+                </button>
+              </>
+            )}
             <span>·</span>
             <button
               onClick={onOpenPasteModal}

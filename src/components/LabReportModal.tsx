@@ -209,6 +209,22 @@ export function LabReportModal({
     };
   }, [isOpen, dypcetHeaderUrl]);
 
+  // Keep Practical No & Aim synced with the active graded lab assignment report
+  const lastSyncedLabKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isOpen || !labGradingReport) return;
+    const syncKey = `${labGradingReport.assignmentId}:${labGradingReport.verificationCode}`;
+    if (lastSyncedLabKeyRef.current !== syncKey) {
+      lastSyncedLabKeyRef.current = syncKey;
+      const formattedNo = /^practical\s/i.test(labGradingReport.practicalNo.trim())
+        ? labGradingReport.practicalNo.trim()
+        : `Practical ${labGradingReport.practicalNo.trim() || '01'}`;
+      setPracticalNo(formattedNo);
+      setAimText(labGradingReport.aim || '');
+      setIncludeAcademicSections(true);
+    }
+  }, [isOpen, labGradingReport]);
+
   const handleUploadCustomHeader = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;

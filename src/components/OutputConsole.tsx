@@ -234,7 +234,7 @@ export function OutputConsole({
           >
             {!result && !isRunning && (
               <div className="text-neutral-500 space-y-2 py-4">
-                <p>CForge Advanced C &amp; C++ Runtime initialized.</p>
+                <p>CForge — Online C/C++ Compiler initialized.</p>
                 <p>Supports pointers, structs, linked lists, trees, STL, macros, conio.h, and BGI graphics.</p>
                 <p className="text-neutral-600">
                   Press <span className="text-neutral-400">Ctrl + F9</span> or click{' '}
